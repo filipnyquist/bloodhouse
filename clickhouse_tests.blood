@@ -787,3 +787,129 @@ test "live pool supports concurrent forked users" {
         assert st.idle >= 1u64
     }
 }
+
+test "live insert encoding failure marks the connection closed" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_bad_ins")?
+        let _ = conn.execute("CREATE TABLE blood_bad_ins (id UInt8) ENGINE = Memory")?
+        let rows: Vec<Vec<Value>> = [[Value.Int(-5i64)]]
+        let failed: bool = try {
+            let _ = conn.insert_rows("INSERT INTO blood_bad_ins (id) VALUES", rows)?
+            false
+        } catch {
+            Error.TypeMismatch(_) => true,
+            e => fail e,
+        }
+        assert failed
+        assert Conn.is_closed(conn)
+        let next_failed: bool = try {
+            let _ = conn.query("SELECT 1")?
+            false
+        } catch {
+            Error.Closed => true,
+            e => fail e,
+        }
+        assert next_failed
+    }
+}
+
+test "live server exception fails fast and closes the connection" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let failed: bool = try {
+            let _ = conn.query("SELECT * FROM blood_missing_table_xyz")?
+            false
+        } catch {
+            Error.Server(se) => se.code == 60i32, // UNKNOWN_TABLE
+            e => fail e,
+        }
+        assert failed
+        assert Conn.is_closed(conn)
+        let next_failed: bool = try {
+            let _ = conn.query("SELECT toUInt64(99) AS n")?
+            false
+        } catch {
+            Error.Closed => true,
+            e => fail e,
+        }
+        assert next_failed
+    }
+}
+
+test "live columnar streaming insert and pooled convenience methods" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let pc: PoolConfig = PoolConfig.from_url(url)?
+        pc.max_size = 2u64
+        let pool: Pool = Pool.open(pc)?
+        defer pool.close()
+        let _ = pool.execute("DROP TABLE IF EXISTS blood_pool_conv")?
+        let _ = pool.execute("CREATE TABLE blood_pool_conv (id UInt64, label String) ENGINE = Memory")?
+        pool.ping()?
+
+        let r1: Vec<Vec<Value>> = []
+        for i in 0u64..5u64 {
+            let row: Vec<Value> = Vec.with_capacity<Value>(2u64)
+            row.push(Value.UInt(i))
+            row.push(Value.Str("rows"))
+            r1.push(move row)
+        }
+        assert pool.insert_rows("INSERT INTO blood_pool_conv (id, label) VALUES", r1)? == 5u64
+
+        let next_id: u64 = 5u64
+        let n2: u64 = pool.insert_from("INSERT INTO blood_pool_conv (id, label) VALUES", || -> Option<Vec<Value>> {
+            if next_id >= 10u64 { return Option.None }
+            let row: Vec<Value> = Vec.with_capacity<Value>(2u64)
+            row.push(Value.UInt(next_id))
+            row.push(Value.Str("callback"))
+            next_id += 1u64
+            Option.Some(move row)
+        })?
+        assert n2 == 5u64
+
+        let batch: u64 = 0u64
+        let n3: u64 = pool.insert_columns_from("INSERT INTO blood_pool_conv (id, label) VALUES", || -> Option<Vec<Vec<Value>>> {
+            batch += 1u64
+            if batch > 3u64 { return Option.None }
+            let ids: Vec<Value> = Vec.with_capacity<Value>(4u64)
+            let labels: Vec<Value> = Vec.with_capacity<Value>(4u64)
+            for j in 0u64..4u64 {
+                ids.push(Value.UInt(10u64 + (batch - 1u64) * 4u64 + j))
+                labels.push(Value.Str("columnar"))
+            }
+            let cols: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(2u64)
+            cols.push(move ids)
+            cols.push(move labels)
+            Option.Some(move cols)
+        })?
+        assert n3 == 12u64
+
+        let total: QueryResult = pool.query("SELECT count(), sum(id) FROM blood_pool_conv")?
+        let tr: Vec<Vec<Value>> = total.rows()
+        assert tr[0u64][0u64] == Value.UInt(22u64)
+        assert tr[0u64][1u64] == Value.UInt(21u64 * 22u64 / 2u64)
+
+        let filtered: QueryResult = pool.query_params(
+            "SELECT count() FROM blood_pool_conv WHERE id >= {x:UInt64}",
+            [QueryParam { name: "x", value: Value.UInt(20u64) }],
+        )?
+        assert filtered.rows()[0u64][0u64] == Value.UInt(2u64)
+
+        let seen: u64 = 0u64
+        let summary: QuerySummary = pool.query_each_block("SELECT id, label FROM blood_pool_conv ORDER BY id", |b: Block| -> bool {
+            seen += b.rows_len()
+            true
+        })?
+        assert summary.rows == 22u64 && seen == 22u64
+        let st: pool.Stats = pool.stats()
+        assert st.in_use == 0u64
+    }
+}

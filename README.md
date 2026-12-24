@@ -41,7 +41,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.4.0 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.5.0 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -54,7 +54,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.4.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.5.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -205,7 +205,9 @@ values: `Null`, `UInt`, `Int`, `Float`, `Bool`, `Str`, `Bytes`, `Date`, `DateTim
 `Conn.execute(sql)` runs a statement through the same result loop and returns its
 `QueryResult` (useful for `CREATE`, `DROP`, `TRUNCATE`, `ALTER`, or `INSERT ... SELECT`).
 `Conn.ping()` checks liveness; `Conn.cancel()` sends a protocol `Cancel` packet for an in-flight
-query.
+query. A server `Exception` packet is terminal for the query (ClickHouse does not send
+`EndOfStream` after it); the client fails fast with `Error.Server` and marks the connection
+closed rather than guessing whether the server kept it in sync. 
 
 ## Inserts
 
@@ -251,8 +253,16 @@ let inserted: u64 = conn.insert_from(
 )?
 ```
 
-`insert_from_params` supports `{name:Type}` parameters in the `INSERT` query text. A row-length
-or encoding error mid-insert leaves the connection unusable; discard/close it.
+`insert_from_params` supports `{name:Type}` parameters in the `INSERT` query text.
+
+For columnar producers, `Conn.insert_columns_from(sql, next_chunk)` takes a callback returning
+`Option<Vec<Vec<Value>>>`: one `Vec<Value>` per column (in the `INSERT` column order) with equal
+row counts. Values are moved straight into the outgoing `Block` with no row transposition or
+per-row allocation; `insert_columns_from_params` supports `{name:Type}` parameters.
+
+Any error after an `INSERT` query has started (row-length/encoding mismatch, server exception,
+protocol or I/O error) marks the connection closed so it is never reused mid-stream; the pool
+discards closed connections automatically on release.
 
 ## Values and supported types
 
@@ -297,7 +307,9 @@ Not yet supported: `JSON`/`Object('json')`, `Dynamic`, `Variant`, `AggregateFunc
 ## Errors
 
 `Error` variants: `Config`, `Io`, `Tls`, `Protocol`, `Server(ServerError)`, `Closed`, `Busy`,
-`Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`, `Compression`.
+`Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`, `Compression`. A server exception is
+terminal for that query: the client fails fast with `Error.Server` and marks the connection
+closed (ClickHouse sends no `EndOfStream` after an exception).
 
 `ServerError` carries `code: i32`, `name`, `message`, `stack_trace`, and `nested`.
 `ServerError.is_auth()` and `ServerError.is_timeout()` are convenience checks. A server
@@ -327,6 +339,11 @@ defer pool.release(move lease)             // or pool.discard(move lease)
 let rows = lease.conn.query("SELECT 1")?
 ```
 
+- **Pooled convenience methods** (acquire, run, return in one call):
+  `Pool.query`, `Pool.query_with_settings`, `Pool.query_params`,
+  `Pool.query_params_with_settings`, `Pool.execute`, `Pool.ping`, `Pool.query_each_block*`,
+  `Pool.insert_rows*`, `Pool.insert_from*`, and `Pool.insert_columns_from*`. A closed/errored
+  connection is closed and its slot discarded automatically by the pool release path.
 - `PoolConfig { config, max_size, min_idle, idle_ttl_ns, max_lifetime_ns, acquire_timeout_ms,
   test_on_checkout }`; `PoolConfig.from_url`, `Pool.open`, `Pool.open_url`,
   `Pool.open_with_roots`, `Pool.open_url_with_roots` (explicit TLS `tls.TrustStore`).
@@ -372,8 +389,9 @@ The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_comp_test`,
 (including Decimals, 128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`;
 check query parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks);
 test streaming queries with early cancel (including compressed skip-drain across all column
-types) and callback-driven inserts; and test pooling (warmup, reuse, capacity timeout,
-discard, concurrent forked users, TLS pools).
+types), row and columnar callback-driven inserts, insert error isolation, server exception
+handling, and pooling (warmup, reuse, capacity timeout, discard, concurrent forked users,
+TLS pools, and pooled convenience methods).
 
 ## Performance
 

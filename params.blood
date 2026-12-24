@@ -119,6 +119,7 @@ priv fn sql_literal(move v: Value) -> str fails { Error } {
         .Map(_) => fail Error.Unsupported("Map values are not supported as query parameters"),
         .Decimal(s) => s.clone(),
         .BigInt(s) => s.clone(),
+        .Json(s) => "'${escape_sql_string(s)}'",
     }
 }
 
@@ -156,5 +157,6 @@ pub fn format_param_value(move v: Value) -> str fails { Error } {
         .Uuid(bytes) => "'${format_uuid(bytes)}'",
         .Decimal(s) => "'${s}'",
         .BigInt(s) => "'${s}'",
+        .Json(s) => "'${escape_sql_string(s)}'",
     }
 }

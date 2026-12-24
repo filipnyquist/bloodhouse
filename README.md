@@ -41,7 +41,15 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
   callback and send blocks incrementally.
 - Typed value extraction (`FromValue`, `QueryResult.column_typed`, `Block.column_typed`,
   `Column.into_values`, `Value.into_type`, `Value.into_bytes`) for converting decoded columns
-  into `u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `bool`, `str`, `Option<T>`, `Vec<T>`, and `[Value]`.
+  into `u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `bool`, `str`, `Option<T>`, `Vec<T>`, `std.json.Value`,
+  and `Value`.
+- `@derive(clickhouse.Row)` generates column-mapped, zero-clone row decoders for `Block`,
+  `QueryResult`, `Conn.query_rows*`, and `Pool.query_rows*`, with `@clickhouse.Row(column: "...")`
+  renames and `@clickhouse.Row(json: true)` typed JSON decoding for `std.Json` structs.
+- ClickHouse `JSON`, `JSON(...)`, `Nullable(JSON)`, `Array(JSON)`, `Map(..., JSON)` and tuple
+  fields decode to `Value.Json(str)` without re-parsing on read; inserts accept `Value.Json(...)`,
+  JSON text in `Value.Str(...)`, or `Value.Null`; `Value.from_json`/`into_json` convert to and
+  from `std.Json` types.
 - A bounded, thread-safe connection pool (`Pool`, `PoolConfig`, `Lease`) over `pkg/pool` with
   LIFO reuse, warmup, acquire timeouts, checkout ping probing, idle/lifetime expiry, and TLS
   trust-store support.
@@ -57,7 +65,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.7.0 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.0 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -70,7 +78,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.7.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -212,7 +220,7 @@ let res = conn.query_params(
 ```
 
 `Conn.query_params_with_settings(sql, settings, params)` combines both. Supported parameter
-values: `Null`, `UInt`, `Int`, `Float`, `Bool`, `Str`, `Bytes`, `Date`, `DateTime`,
+values: `Null`, `UInt`, `Int`, `Float`, `Bool`, `Str`, `Bytes`, `Json`, `Date`, `DateTime`,
 `DateTime64` (raw ticks), `Uuid`, `Array`, `Tuple`. `DateTime` parameters format as UTC
 `YYYY-MM-DD HH:MM:SS`.
 
@@ -300,6 +308,67 @@ let maybe: Vec<Option<u64>> = ...
   String/Bytes columns. `Vec<u8>` as a `FromValue` target means `Array(UInt8)`; use
   `Value.into_bytes()` for a ClickHouse `String`.
 
+### Row derive
+
+`@derive(clickhouse.Row)` decodes typed structs straight from columns, moving string, array, and
+JSON values without cloning:
+
+```blood
+@derive(std.Json)
+pub struct Profile {
+    pub name: str
+    pub age: u64
+}
+
+@derive(clickhouse.Row)
+pub struct User {
+    pub id: u64
+    @clickhouse.Row(column: "user_name") pub name: str
+    pub score: Option<f64>
+    pub tags: Vec<str>
+    @clickhouse.Row(json: true) pub profile: Profile
+    pub raw_json: str
+}
+
+let users: Vec<User> = conn.query_rows<User>(
+    "SELECT id, user_name, score, tags, profile, raw_json FROM users ORDER BY id",
+)?
+```
+
+Fields decode through `FromValue` (`u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `bool`, `str`,
+`Option<T>`, `Vec<T>`, `std.json.Value`, `Value`, and your own `FromValue` impls). Extra result
+columns are ignored; missing or duplicate requested columns and length mismatches fail with
+`Error.TypeMismatch`. `@clickhouse.Row(column: "...")` maps a field to a different column name,
+and `@clickhouse.Row(json: true)` decodes JSON text through `std.json.decode` into any type that
+implements `std.Json`. `Block.rows_typed<T>()` and `QueryResult.rows_typed<T>()` are the
+underlying helpers; `Conn.query_rows_params` and pooled `Pool.query_rows*` are also available.
+
+### JSON columns
+
+`JSON` and `JSON(...)` columns decode to `Value.Json(str)` holding the server's compact UTF-8
+JSON text, with no DOM parse or extra allocation on the hot path. The connector automatically
+sends `output_format_native_write_json_as_string=1` on ClickHouse 24.8+, which makes native
+`JSON` columns use the string representation on the wire in both directions (including
+`Nullable(JSON)`, `Array(JSON)`, `Map(..., JSON)` and tuple fields).
+
+```blood
+let rows = conn.insert_rows(
+    "INSERT INTO events (id, payload) VALUES",
+    [[Value.UInt(1), Value.from_json(Profile { name: "ada", age: 36 })]],
+)?
+let payloads: Vec<std.json.Value> = conn.query("SELECT payload FROM events")?
+    .column_typed<std.json.Value>("payload")?
+let raw: Vec<Value> = conn.query("SELECT payload FROM events")?.column_typed<Value>("payload")?
+let profile: Profile = raw[0u64].clone().into_json<Profile>()?
+```
+
+- Decode a `Value.Json` as `std.json.Value` via `FromValue`/`column_typed`/a `Row` field, or as
+  any `std.Json` type with `value.into_json<T>()`.
+- Build insert values from any `std.Json` type with `Value.from_json(x)`. `Value.Str` JSON text
+  and `Value.Null` (`{}`) are also accepted for `JSON` columns.
+- `@clickhouse.Row(json: true)` fields decode a JSON column directly into a `std.Json` struct;
+  plain `str` fields receive the raw JSON text.
+
 ## Values and supported types
 
 | ClickHouse type(s) | Decoded `Value` | Encoding accepts |
@@ -326,6 +395,7 @@ let maybe: Vec<Option<u64>> = ...
 | `SimpleAggregateFunction(f, T)` | inner `T` | inner `T` |
 | `Decimal(P, S)`, `Decimal32/64/128/256(S)` | `Decimal(str)` with exactly `S` fractional digits | `Decimal`, `Str`, `Int`, `UInt` |
 | `Int128`, `UInt128`, `Int256`, `UInt256` | `BigInt(str)` decimal | `BigInt`, `Str`, `Int`, `UInt` |
+| `JSON`, `JSON(...)` | `Json(str)` compact UTF-8 JSON text | `Json`, `Str` (JSON text), `Null` (`{}`) |
 | `Nothing`, `Null` | `Null` (one zero byte per value on the wire) | any value (writes zero) |
 | `IntervalYear`…`IntervalNanosecond` | `Int(i64)` | `Int`, `UInt` |
 
@@ -337,8 +407,9 @@ Type strings are parsed by `parse_type_name` into [[TypeSpec]]; unsupported type
 and 32 bytes for `P <= 76`. Decimal strings are parsed and formatted with exact fixed-width
 big-integer arithmetic; decimal columns are signed.
 
-Not yet supported: `JSON`/`Object('json')`, `Dynamic`, `Variant`, `AggregateFunction`,
-`Nested` (ClickHouse flattens it into separate array columns), and custom/sparse serialization.
+Not yet supported: legacy `Object('json')`, `LowCardinality(JSON)`, `Dynamic`, `Variant`,
+`AggregateFunction`, `Nested` (ClickHouse flattens it into separate array columns), and
+custom/sparse serialization.
 
 ## Errors
 
@@ -420,15 +491,15 @@ CLICKHOUSE_TEST_CA=/path/to/ca.crt \
 blood test
 ```
 
-The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_comp_test`,
+The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_ch_json`, `blood_comp_test`,
 `blood_stream_test`, `blood_stream_ins` and `blood_skip_types`; exercise every supported type
-(including Decimals, 128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`;
-check query parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks);
-test streaming queries with early cancel (including compressed skip-drain across all column
-types), row and columnar callback-driven inserts, insert error isolation, server exception
-handling, typed value extraction, ZSTD server-to-client frame decoding, and pooling (warmup,
-reuse, capacity timeout, discard, concurrent forked users, TLS pools, and pooled convenience
-methods).
+(including Decimals, 128/256-bit integers, Nothing, Interval and nested JSON) through `INSERT`
+and `SELECT`; check query parameters (including JSON) and `@derive(clickhouse.Row)` queries;
+test LZ4/ZSTD compression round-trips (including multi-frame blocks); test streaming queries
+with early cancel (including compressed skip-drain across all column types), row and columnar
+callback-driven inserts, insert error isolation, server exception handling, typed value
+extraction, ZSTD server-to-client frame decoding, and pooling (warmup, reuse, capacity timeout,
+discard, concurrent forked users, TLS pools, and pooled convenience methods).
 
 ## Performance
 

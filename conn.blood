@@ -523,6 +523,13 @@ priv fn skip_bytes(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.s
 priv fn skip_column(mut c: Conn, spec: TypeSpec, n: u64) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
+    read_column_prefixes(mut c, spec)?
+    skip_column_data(mut c, spec, n)?
+}
+
+priv fn skip_column_data(mut c: Conn, spec: TypeSpec, n: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
     match spec {
         .UInt8 | .Int8 | .Bool | .Nothing | .Enum8 { pairs: _ } => skip_bytes(mut c, n)?,
         .UInt16 | .Int16 | .Date | .Enum16 { pairs: _ } => skip_bytes(mut c, n * 2u64)?,
@@ -540,15 +547,21 @@ priv fn skip_column(mut c: Conn, spec: TypeSpec, n: u64) needs {
                 skip_bytes(mut c, len)?
             }
         }
+        .Json => {
+            for _ in 0u64..n {
+                let len: u64 = read_varint(mut c)?
+                skip_bytes(mut c, len)?
+            }
+        }
         .Nullable { inner } => {
             skip_bytes(mut c, n)?
-            skip_column(mut c, inner.view().to_owned(), n)?
+            skip_column_data(mut c, inner.view().to_owned(), n)?
         }
         .Array { inner } => {
             if n > 0u64 {
                 skip_bytes(mut c, (n - 1u64) * 8u64)?
                 let total: u64 = read_u64(mut c)?
-                skip_column(mut c, inner.view().to_owned(), total)?
+                skip_column_data(mut c, inner.view().to_owned(), total)?
             }
         }
         .LowCardinality { inner } => {
@@ -557,9 +570,9 @@ priv fn skip_column(mut c: Conn, spec: TypeSpec, n: u64) needs {
             let index_size: u64 = read_u64(mut c)?
             let inner_spec: TypeSpec = inner.view().to_owned()
             if inner_spec is .Nullable { inner: box } {
-                skip_column(mut c, box.view().to_owned(), index_size)?
+                skip_column_data(mut c, box.view().to_owned(), index_size)?
             } else {
-                skip_column(mut c, inner_spec, index_size)?
+                skip_column_data(mut c, inner_spec, index_size)?
             }
             let _num_keys: u64 = read_u64(mut c)?
             let key_type: u64 = ser & 15u64
@@ -572,15 +585,15 @@ priv fn skip_column(mut c: Conn, spec: TypeSpec, n: u64) needs {
         }
         .Tuple { items } => {
             for t in items {
-                skip_column(mut c, t, n)?
+                skip_column_data(mut c, t, n)?
             }
         }
         .Map { key, value } => {
             if n > 0u64 {
                 skip_bytes(mut c, (n - 1u64) * 8u64)?
                 let total: u64 = read_u64(mut c)?
-                skip_column(mut c, key.view().to_owned(), total)?
-                skip_column(mut c, value.view().to_owned(), total)?
+                skip_column_data(mut c, key.view().to_owned(), total)?
+                skip_column_data(mut c, value.view().to_owned(), total)?
             }
         }
     }
@@ -904,6 +917,17 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 
 // ── Query packet and result loop ────────────────────────────────────────────
 
+priv fn settings_has(settings: [Setting], name: str) -> bool {
+    for i in 0u64..settings.len() {
+        if settings[i].name == name { return true }
+    }
+    false
+}
+
+priv fn server_supports_json_text(c: Conn) -> bool {
+    c.server.version_major > 24u64 || (c.server.version_major == 24u64 && c.server.version_minor >= 8u64)
+}
+
 priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
@@ -911,6 +935,14 @@ priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [Q
     put_str(mut c.tx, "") // query_id
     if c.revision >= REV_CLIENT_INFO { write_client_info(mut c) }
     // Our revision always serializes settings as strings.
+    if server_supports_json_text(c) {
+        let json_setting: str = "output_format_native_write_json_as_string"
+        if !settings_has(c.base_settings.view_of(), json_setting) && !settings_has(settings, json_setting) {
+            put_str(mut c.tx, json_setting)
+            put_u8(mut c.tx, 0u8)
+            put_str(mut c.tx, "1")
+        }
+    }
     write_setting_pairs(mut c, c.base_settings.view_of(), 0u8)
     write_setting_pairs(mut c, settings, 0u8)
     put_str(mut c.tx, "") // settings terminator

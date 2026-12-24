@@ -31,6 +31,8 @@ pub enum Value {
     Decimal(str),
     /// Signed/unsigned 128- or 256-bit integer in decimal (`"-170141183460..."`).
     BigInt(str),
+    /// ClickHouse `JSON` column serialized as UTF-8 JSON text.
+    Json(str),
 }
 
 /// True for [[Value.Null]].
@@ -76,6 +78,8 @@ pub enum TypeSpec {
     Decimal { width: u8, scale: u8 },
     /// ClickHouse `Nothing` / `Null` (zero-width values; usually inside `Nullable`).
     Nothing,
+    /// ClickHouse `JSON` (including `JSON(...)` typed-path declarations).
+    Json,
 }
 
 /// Column name and declared ClickHouse type from a result header.
@@ -334,6 +338,8 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
     if s == "Float64" { return .Float64 }
     if s == "Bool" { return .Bool }
     if s == "String" { return .String }
+    if s == "JSON" { return .Json }
+    if strip_wrapper(s, "JSON(") is .Some(_inner) { return .Json }
     if s == "Date" { return .Date }
     if s == "Date32" { return .Date32 }
     if s == "DateTime" { return .DateTime }
@@ -445,11 +451,13 @@ pub fn value_from_bytes(move bytes: Vec<u8>) -> Value {
     }
 }
 
-/// Raw UTF-8 bytes of a string-like [[Value]] (`Str` or `Bytes`), or `None` for other variants.
+/// Raw UTF-8 bytes of a string-like [[Value]] (`Str`, `Bytes`, or `Json`), or `None` for
+/// other variants.
 pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
     match v {
         .Str(s) => .Some(std.bytes.of_str(s)),
         .Bytes(b) => .Some(b.clone()),
+        .Json(s) => .Some(std.bytes.of_str(s)),
         _ => .None,
     }
 }
@@ -506,6 +514,14 @@ pub fn Value.as_decimal(v: Value) -> Option<str> {
 pub fn Value.as_bigint(v: Value) -> Option<str> {
     match v {
         .BigInt(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The JSON text of `Value.Json`, or `None` for another variant.
+pub fn Value.as_json(v: Value) -> Option<str> {
+    match v {
+        .Json(s) => .Some(s.clone()),
         _ => .None,
     }
 }

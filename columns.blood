@@ -97,8 +97,60 @@ priv fn parse_dotted_ipv4(text: str) -> Option<u32> {
     .Some(v)
 }
 
+priv fn spec_contains_json(spec: TypeSpec) -> bool {
+    match spec {
+        .Json => true,
+        .Nullable { inner } => spec_contains_json(inner.view().to_owned()),
+        .Array { inner } => spec_contains_json(inner.view().to_owned()),
+        .LowCardinality { inner } => spec_contains_json(inner.view().to_owned()),
+        .Tuple { items } => {
+            for t in items {
+                if spec_contains_json(t) { return true }
+            }
+            false
+        },
+        .Map { key, value } => spec_contains_json(key.view().to_owned()) || spec_contains_json(value.view().to_owned()),
+        _ => false,
+    }
+}
+
+/// Reads the native serialization prefixes of every nested column before any column data.
+/// JSON columns carry a `u64` serialization version; requesting
+/// `output_format_native_write_json_as_string=1` makes it `1` (`OBJECT_STRING`), followed by
+/// one length-prefixed JSON text per row.
+priv fn read_column_prefixes(mut c: Conn, spec: TypeSpec) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match spec {
+        .Json => {
+            let version: u64 = read_u64(mut c)?
+            if version != 1u64 {
+                fail Error.Unsupported("JSON column native serialization requires OBJECT_STRING (version 1); got ${version}")
+            }
+        },
+        .Nullable { inner } => read_column_prefixes(mut c, inner.view().to_owned())?,
+        .Array { inner } => read_column_prefixes(mut c, inner.view().to_owned())?,
+        .Tuple { items } => {
+            for t in items { read_column_prefixes(mut c, t)? }
+        },
+        .Map { key, value } => {
+            read_column_prefixes(mut c, key.view().to_owned())?
+            read_column_prefixes(mut c, value.view().to_owned())?
+        },
+        .LowCardinality { inner } => {
+            if spec_contains_json(inner.view().to_owned()) {
+                fail Error.Unsupported("LowCardinality(JSON) is not supported")
+            }
+        },
+        _ => (),
+    }
+}
+
 /// Decodes `n` rows of `spec` from the stream.
 priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    read_column_prefixes(mut c, spec)?
+    decode_column_data(mut c, spec, n)?
+}
+
+priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let out: Vec<Value> = Vec.with_capacity<Value>(n)
     match spec {
         .UInt8 => {
@@ -227,7 +279,7 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
         .Nullable { inner: inner_box } => {
             let nulls: Vec<u8> = read_bytes_vec(mut c, n)?
             let inner: TypeSpec = inner_box.view().to_owned()
-            let inner_vals: Vec<Value> = decode_column(mut c, inner, n)?
+            let inner_vals: Vec<Value> = decode_column_data(mut c, inner, n)?
             for i in 0u64..n {
                 if nulls[i] != 0u8 {
                     out.push(Value.Null)
@@ -241,7 +293,7 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
             for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
             let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
             let inner: TypeSpec = inner_box.view().to_owned()
-            let flat: Vec<Value> = decode_column(mut c, inner, total)?
+            let flat: Vec<Value> = decode_column_data(mut c, inner, total)?
             let start: u64 = 0u64
             for i in 0u64..n {
                 let end: u64 = offsets[i]
@@ -257,7 +309,7 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
         .Tuple { items: types } => {
             let cols: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(types.len())
             for t in types {
-                cols.push(decode_column(mut c, t, n)?)
+                cols.push(decode_column_data(mut c, t, n)?)
             }
             for i in 0u64..n {
                 let tup: Vec<Value> = Vec.with_capacity<Value>(cols.len())
@@ -271,8 +323,8 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
             let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
             let key_spec: TypeSpec = key_box.view().to_owned()
             let val_spec: TypeSpec = val_box.view().to_owned()
-            let keys: Vec<Value> = decode_column(mut c, key_spec, total)?
-            let vals: Vec<Value> = decode_column(mut c, val_spec, total)?
+            let keys: Vec<Value> = decode_column_data(mut c, key_spec, total)?
+            let vals: Vec<Value> = decode_column_data(mut c, val_spec, total)?
             let start: u64 = 0u64
             for i in 0u64..n {
                 let end: u64 = offsets[i]
@@ -285,6 +337,16 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
                 }
                 out.push(Value.Map(move entries))
                 start = end
+            }
+        }
+        .Json => {
+            for _ in 0u64..n {
+                let v: Value = read_string_value(mut c)?
+                match move v {
+                    .Str(text) => out.push(Value.Json(move text)),
+                    .Bytes(_) => fail Error.Protocol("JSON column value is not valid UTF-8"),
+                    _ => fail Error.Protocol("unexpected decoded value in JSON column"),
+                }
             }
         }
         .LowCardinality { inner: inner_box } => {
@@ -314,7 +376,7 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
 priv fn decode_lc_dictionary(mut c: Conn, inner: TypeSpec, index_size: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if inner is .Nullable { inner: inner_box } {
         let value_spec: TypeSpec = inner_box.view().to_owned()
-        let raw: Vec<Value> = decode_column(mut c, value_spec, index_size)?
+        let raw: Vec<Value> = decode_column_data(mut c, value_spec, index_size)?
         let out: Vec<Value> = Vec.with_capacity<Value>(index_size)
         for i in 0u64..index_size {
             if i == 0u64 {
@@ -325,7 +387,7 @@ priv fn decode_lc_dictionary(mut c: Conn, inner: TypeSpec, index_size: u64) -> V
         }
         return out
     }
-    decode_column(mut c, inner, index_size)?
+    decode_column_data(mut c, inner, index_size)?
 }
 
 priv fn decode_lc_keys(mut c: Conn, key_type: u64, n: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
@@ -476,6 +538,7 @@ priv fn default_value(spec: TypeSpec) -> Value {
             Value.Tuple(move vals)
         }
         .Map { key: _, value: _ } => Value.Map([]),
+        .Json => Value.Json("{}"),
     }
 }
 
@@ -574,7 +637,33 @@ priv fn encode_decimal_values(mut out: std.bytes.Bytes, vals: [Value], width: u6
 }
 
 /// Encodes `vals` (one [[Value]] per row) for `spec` into `out`.
+priv fn write_column_prefixes(mut out: std.bytes.Bytes, spec: TypeSpec) fails { Error } {
+    match spec {
+        .Json => put_u64_le(mut out, 1u64),
+        .Nullable { inner } => write_column_prefixes(mut out, inner.view().to_owned())?,
+        .Array { inner } => write_column_prefixes(mut out, inner.view().to_owned())?,
+        .Tuple { items } => {
+            for t in items { write_column_prefixes(mut out, t)? }
+        },
+        .Map { key, value } => {
+            write_column_prefixes(mut out, key.view().to_owned())?
+            write_column_prefixes(mut out, value.view().to_owned())?
+        },
+        .LowCardinality { inner } => {
+            if spec_contains_json(inner.view().to_owned()) {
+                fail Error.Unsupported("LowCardinality(JSON) is not supported")
+            }
+        },
+        _ => (),
+    }
+}
+
 priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) fails { Error } {
+    write_column_prefixes(mut out, spec)?
+    encode_column_data(mut out, spec, vals)?
+}
+
+priv fn encode_column_data(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) fails { Error } {
     match spec {
         .UInt8 => {
             for i in 0u64..vals.len() {
@@ -770,7 +859,7 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
                 }
             }
             out.push_bytes(nulls.view_of())
-            encode_column(mut out, inner, fill.view_of())?
+            encode_column_data(mut out, inner, fill.view_of())?
         }
         .Array { inner: inner_box } => {
             let inner: TypeSpec = inner_box.view().to_owned()
@@ -788,7 +877,7 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
                 for i in 0u64..items.len() { flat.push(items[i].clone()) }
             }
             out.push_bytes(offsets.view_of())
-            encode_column(mut out, inner, flat.view_of())?
+            encode_column_data(mut out, inner, flat.view_of())?
         }
         .Tuple { items: types } => {
             let ncols: u64 = types.len()
@@ -806,7 +895,7 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
                     }
                 }
                 let spec_j: TypeSpec = types[j].clone()
-                encode_column(mut out, spec_j, col.view_of())?
+                encode_column_data(mut out, spec_j, col.view_of())?
             }
         }
         .Map { key: key_box, value: val_box } => {
@@ -830,9 +919,20 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
                 }
             }
             out.push_bytes(offsets.view_of())
-            encode_column(mut out, key_spec, keys.view_of())?
-            encode_column(mut out, val_spec, map_vals.view_of())?
+            encode_column_data(mut out, key_spec, keys.view_of())?
+            encode_column_data(mut out, val_spec, map_vals.view_of())?
         }
+        .Json => {
+            for i in 0u64..vals.len() {
+                let v: Value = vals[i].clone()
+                match v {
+                    .Json(text) => put_str(mut out, text),
+                    .Str(text) => put_str(mut out, text),
+                    .Null => put_str(mut out, "{}"),
+                    _ => fail Error.TypeMismatch("expected Json or Str value for JSON column"),
+                }
+            }
+        },
         .LowCardinality { inner: inner_box } => {
             encode_low_cardinality(mut out, inner_box.view().to_owned(), vals)?
         }
@@ -894,6 +994,7 @@ priv fn values_equal(a: Value, b: Value) -> bool {
         },
         .Decimal(x) => match b { .Decimal(y) => x == y, _ => false },
         .BigInt(x) => match b { .BigInt(y) => x == y, _ => false },
+        .Json(x) => match b { .Json(y) => x == y, _ => false },
     }
 }
 
@@ -955,7 +1056,7 @@ priv fn encode_low_cardinality(mut out: std.bytes.Bytes, inner: TypeSpec, vals: 
         let wire_dict: Vec<Value> = Vec.with_capacity<Value>(index_size)
         wire_dict.push(default_value(value_spec))
         for i in 0u64..dict.len() { wire_dict.push(dict[i].clone()) }
-        encode_column(mut out, value_spec, wire_dict.view_of())?
+        encode_column_data(mut out, value_spec, wire_dict.view_of())?
         put_u64_le(mut out, n)
         encode_lc_keys(mut out, key_type, keys.view_of())
     } else {
@@ -975,7 +1076,7 @@ priv fn encode_low_cardinality(mut out: std.bytes.Bytes, inner: TypeSpec, vals: 
         put_u64_le(mut out, LC_VERSION)
         put_u64_le(mut out, LC_FLAGS | key_type)
         put_u64_le(mut out, index_size)
-        encode_column(mut out, inner, dict.view_of())?
+        encode_column_data(mut out, inner, dict.view_of())?
         put_u64_le(mut out, n)
         encode_lc_keys(mut out, key_type, keys.view_of())
     }

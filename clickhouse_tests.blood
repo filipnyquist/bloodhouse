@@ -709,7 +709,7 @@ test "live compressed streaming cancel drains blocks of every supported column t
         let conn: Conn = connect(cfg)?
         defer conn.close()
         let _ = conn.execute("DROP TABLE IF EXISTS blood_skip_types")?
-        let _ = conn.execute("CREATE TABLE blood_skip_types (id UInt8, a UInt16, b Int32, c Float64, d Date32, dt DateTime64(3), uid UUID, e Enum8('x' = 1, 'y' = 2), s String, fs FixedString(4), n Nullable(String), arr Array(UInt32), tup Tuple(UInt8, String), m Map(String, UInt64), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), i128 Int128, dec Decimal(18, 4), ip IPv4, ip6 IPv6) ENGINE = Memory")?
+        let _ = conn.execute("CREATE TABLE blood_skip_types (id UInt8, a UInt16, b Int32, c Float64, d Date32, dt DateTime64(3), uid UUID, e Enum8('x' = 1, 'y' = 2), s String, fs FixedString(4), n Nullable(String), arr Array(UInt32), tup Tuple(UInt8, String), m Map(String, UInt64), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), i128 Int128, dec Decimal(18, 4), ip IPv4, ip6 IPv6, j JSON, jn Nullable(JSON), ja Array(JSON)) ENGINE = Memory")?
         let u: [u8; 16] = parse_uuid("00112233-4455-6677-8899-aabbccddeeff") ?? [0u8; 16]
         let ip6_b: Vec<u8> = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
         let rows: Vec<Vec<Value>> = []
@@ -725,9 +725,12 @@ test "live compressed streaming cancel drains blocks of every supported column t
                 Value.BigInt("-170141183460469231731687303715884105728"),
                 Value.Decimal("12345678901234.5678"),
                 Value.Str("192.168.1.1"), Value.Bytes(ip6_b.clone()),
+                Value.Json("{\"a\":1,\"i\":${std.text.show<u64>(i)}}"),
+                if i % 2u64 == 0u64 { Value.Json("{\"k\":true}") } else { Value.Null },
+                Value.Array([Value.Json("{\"x\":1}")]),
             ])
         }
-        let ins: u64 = conn.insert_rows("INSERT INTO blood_skip_types (id, a, b, c, d, dt, uid, e, s, fs, n, arr, tup, m, lc, lcn, i128, dec, ip, ip6) VALUES", rows)?
+        let ins: u64 = conn.insert_rows("INSERT INTO blood_skip_types (id, a, b, c, d, dt, uid, e, s, fs, n, arr, tup, m, lc, lcn, i128, dec, ip, ip6, j, jn, ja) VALUES", rows)?
         assert ins == 40u64
         let calls: u64 = 0u64
         let summary: QuerySummary = conn.query_each_block_with_settings(
@@ -971,5 +974,338 @@ test "live typed column extraction and server ZSTD decoding" {
         assert ss.len() == 1u64 && ss[0u64] == "hi"
         let missing: Result<Vec<u64>, Error> = conn.query("SELECT 1 AS x")?.column_typed<u64>("nope")
         assert missing is .Err(Error.TypeMismatch(_))
+    }
+}
+
+@derive(clickhouse.Row)
+priv struct ChRow {
+    priv id: u64,
+    @clickhouse.Row(column: "label")
+    priv name: str,
+    priv score: Option<f64>,
+    priv tags: Vec<u64>,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChJsonPayload {
+    priv a: u64,
+    priv b: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ChJsonXY {
+    priv x: u64,
+    priv y: str = "",
+}
+
+@derive(clickhouse.Row)
+priv struct ChJsonRow {
+    priv id: u64,
+    @clickhouse.Row(json: true)
+    priv payload: ChJsonXY,
+    priv raw: str,
+}
+
+@derive(clickhouse.Row)
+priv struct ChJsonDomRow {
+    priv id: u64,
+    priv payload: std.json.Value,
+}
+
+test "clickhouse.Row derives column mapping and decodes blocks in order" {
+    let ids: Vec<Value> = [Value.UInt(1u64), Value.UInt(2u64)]
+    let labels: Vec<Value> = [Value.Str("alpha"), Value.Str("beta")]
+    let scores: Vec<Value> = [Value.Null, Value.Float(2.5f64)]
+    let tags: Vec<Value> = [
+        Value.Array([Value.UInt(7u64), Value.UInt(8u64)]),
+        Value.Array([]),
+    ]
+    let cols: Vec<Column> = [
+        Column { name: "tags", type_name: "Array(UInt64)", data: move tags },
+        Column { name: "id", type_name: "UInt64", data: move ids },
+        Column { name: "score", type_name: "Nullable(Float64)", data: move scores },
+        Column { name: "label", type_name: "String", data: move labels },
+    ]
+    let rows: Vec<ChRow> = Block { columns: cols }.rows_typed<ChRow>()?
+    assert rows.len() == 2u64
+    assert rows[0u64].id == 1u64 && rows[0u64].name == "alpha"
+    assert rows[0u64].score is Option.None
+    assert rows[0u64].tags.len() == 2u64 && rows[0u64].tags[1u64] == 8u64
+    assert rows[1u64].id == 2u64 && rows[1u64].name == "beta"
+    match rows[1u64].score {
+        .Some(x) => assert x == 2.5f64,
+        .None => assert false,
+    }
+    assert rows[1u64].tags.len() == 0u64
+
+    let missing: Option<Vec<ChRow>> = try {
+        let cols2: Vec<Column> = [Column { name: "id", type_name: "UInt64", data: [Value.UInt(1u64)] }]
+        .Some(Block { columns: cols2 }.rows_typed<ChRow>()?)
+    } catch {
+        Error.TypeMismatch(_) => .None,
+        e => fail e,
+    }
+    assert missing is .None
+}
+
+test "clickhouse.Row decodes JSON text and std.Json fields" {
+    let ids: Vec<Value> = [Value.UInt(9u64)]
+    let payloads: Vec<Value> = [Value.Json("{\"x\":4,\"y\":\"hi\"}")]
+    let raws: Vec<Value> = [Value.Json("{\"x\":[1,2]}")]
+    let cols: Vec<Column> = [
+        Column { name: "id", type_name: "UInt64", data: move ids },
+        Column { name: "payload", type_name: "JSON", data: move payloads },
+        Column { name: "raw", type_name: "JSON", data: move raws },
+    ]
+    let rows: Vec<ChJsonRow> = Block { columns: cols }.rows_typed<ChJsonRow>()?
+    assert rows[0u64].id == 9u64
+    assert rows[0u64].payload.x == 4u64 && rows[0u64].payload.y == "hi"
+    assert rows[0u64].raw == "{\"x\":[1,2]}"
+
+    let ids2: Vec<Value> = [Value.UInt(1u64)]
+    let doms: Vec<Value> = [Value.Json("{\"k\": [true, null]}")]
+    let cols2: Vec<Column> = [
+        Column { name: "id", type_name: "UInt64", data: move ids2 },
+        Column { name: "payload", type_name: "JSON", data: move doms },
+    ]
+    let dom_rows: Vec<ChJsonDomRow> = Block { columns: cols2 }.rows_typed<ChJsonDomRow>()?
+    match dom_rows[0u64].payload {
+        .Object { keys, values } => {
+            assert keys.len() == 1u64 && keys[0u64] == "k"
+            match values[0u64] {
+                .List { items } => assert items.len() == 2u64,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "json value conversions and parsing" {
+    let payload: ChJsonPayload = ChJsonPayload { a: 7u64, b: "z" }
+    let v: Value = Value.from_json(payload)
+    assert v is .Json(_)
+    let back: ChJsonPayload = v.clone().into_json<ChJsonPayload>()?
+    assert back.a == 7u64 && back.b == "z"
+    let raw: str = v.clone().into_type<str>()?
+    assert raw == "{\"a\":7,\"b\":\"z\"}"
+    let dom: std.json.Value = v.clone().into_type<std.json.Value>()?
+    match dom {
+        .Object { keys, .. } => assert keys.len() == 2u64 && keys[0u64] == "a",
+        _ => assert false,
+    }
+    let bad: Result<ChJsonPayload, Error> = Value.Json("{not json").into_json<ChJsonPayload>()
+    assert bad is .Err(Error.TypeMismatch(_))
+    assert (parse_type_name("JSON")?) is TypeSpec.Json
+    assert (parse_type_name("JSON(a UInt64, b String)")?) is TypeSpec.Json
+    assert (parse_type_name("Nullable(JSON)")?) is TypeSpec.Nullable { inner: _ }
+}
+
+test "live clickhouse.Row queries with connection and pool" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let rows: Vec<ChRow> = conn.query_rows<ChRow>(
+            "SELECT number AS id, concat('u', toString(number)) AS label, if(number = 0, NULL, toFloat64(number) * 1.5) AS score, [number, number + 1] AS tags FROM numbers(3) ORDER BY number",
+        )?
+        assert rows.len() == 3u64
+        assert rows[0u64].id == 0u64 && rows[0u64].name == "u0" && rows[0u64].score is Option.None
+        assert rows[0u64].tags.len() == 2u64 && rows[0u64].tags[0u64] == 0u64 && rows[0u64].tags[1u64] == 1u64
+        assert rows[2u64].id == 2u64 && rows[2u64].name == "u2"
+        match rows[2u64].score {
+            .Some(x) => assert x == 3.0f64,
+            .None => assert false,
+        }
+
+        let params_rows: Vec<ChRow> = conn.query_rows_params<ChRow>(
+            "SELECT {id:UInt64} AS id, 'param' AS label, CAST(NULL AS Nullable(Float64)) AS score, [toUInt64(5)] AS tags",
+            [QueryParam { name: "id", value: Value.UInt(42u64) }],
+        )?
+        assert params_rows.len() == 1u64 && params_rows[0u64].id == 42u64 && params_rows[0u64].name == "param"
+
+        let pool: Pool = Pool.open_url(url)?
+        defer pool.close()
+        let pooled: Vec<ChRow> = pool.query_rows<ChRow>(
+            "SELECT 7 AS id, 'pool' AS label, CAST(NULL AS Nullable(Float64)) AS score, [toUInt64(1), toUInt64(2)] AS tags",
+        )?
+        assert pooled.len() == 1u64 && pooled[0u64].id == 7u64 && pooled[0u64].tags.len() == 2u64
+        let pooled2: Vec<ChRow> = pool.query_rows_params<ChRow>(
+            "SELECT {id:UInt64} AS id, 'pooled' AS label, CAST(NULL AS Nullable(Float64)) AS score, [] AS tags",
+            [QueryParam { name: "id", value: Value.UInt(8u64) }],
+        )?
+        assert pooled2.len() == 1u64 && pooled2[0u64].id == 8u64 && pooled2[0u64].name == "pooled"
+        assert pool.stats().in_use == 0u64
+    }
+}
+
+priv fn json_child(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    try { v.get(key)? } catch {
+        std.NotFound { .. } => fail Error.TypeMismatch("missing JSON key ${key}"),
+    }
+}
+
+priv fn json_number_text(v: std.json.Value, key: str) -> str fails { Error } {
+    match json_child(v, key)? {
+        .Number { value } => value.text.clone(),
+        _ => fail Error.TypeMismatch("JSON key ${key} is not a number"),
+    }
+}
+
+priv fn json_str_text(v: std.json.Value, key: str) -> str fails { Error } {
+    match json_child(v, key)? {
+        .Str { value } => value.clone(),
+        _ => fail Error.TypeMismatch("JSON key ${key} is not a string"),
+    }
+}
+
+test "live JSON columns, nested containers, typed paths, Row fields and params" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json")?
+        let _ = conn.execute("CREATE TABLE blood_ch_json (id UInt64, j JSON, jn Nullable(JSON), ja Array(JSON), jt JSON(x UInt64, y String), jm Map(String, JSON), jtp Tuple(JSON, UInt64), tjj Tuple(JSON, JSON), aj Array(Nullable(JSON))) ENGINE = Memory")?
+        let rows: Vec<Vec<Value>> = []
+        rows.push([
+            Value.UInt(1u64),
+            Value.Json("{\"a\":1,\"b\":\"x\",\"c\":[1,2],\"nested\":{\"k\":true}}"),
+            Value.Json("{\"n\":1}"),
+            Value.Array([Value.Json("{\"a\":1}"), Value.Json("{\"b\":\"z\"}")]),
+            Value.Json("{\"x\":7,\"y\":\"hi\",\"z\":true}"),
+            Value.Map([(Value.Str("p"), Value.Json("{\"q\":2}"))]),
+            Value.Tuple([Value.Json("{\"t\":5}"), Value.UInt(9u64)]),
+            Value.Tuple([Value.Json("{\"a\":1}"), Value.Json("{\"b\":2}")]),
+            Value.Array([Value.Json("{\"x\":1}"), Value.Null]),
+        ])
+        rows.push([
+            Value.UInt(2u64),
+            Value.Str("{\"a\":2}"),
+            Value.Null,
+            Value.Array([]),
+            Value.Json("{\"x\":8}"),
+            Value.Map([]),
+            Value.Tuple([Value.Json("{}"), Value.UInt(10u64)]),
+            Value.Tuple([Value.Json("{}"), Value.Json("{}")]),
+            Value.Array([]),
+        ])
+        let inserted: u64 = conn.insert_rows("INSERT INTO blood_ch_json (id, j, jn, ja, jt, jm, jtp, tjj, aj) VALUES", rows)?
+        assert inserted == 2u64
+
+        let typed: Vec<ChJsonRow> = conn.query_rows<ChJsonRow>("SELECT id, jt AS payload, toString(j) AS raw FROM blood_ch_json WHERE id = 1")?
+        assert typed.len() == 1u64 && typed[0u64].id == 1u64
+        assert typed[0u64].payload.x == 7u64 && typed[0u64].payload.y == "hi"
+
+        let res: QueryResult = conn.query("SELECT id, j, jn, ja, jt, jm, jtp, tjj, aj FROM blood_ch_json ORDER BY id")?
+        let got: Vec<Vec<Value>> = res.rows()
+        assert got.len() == 2u64
+        let j1: std.json.Value = got[0u64][1u64].clone().into_type<std.json.Value>()?
+        assert json_number_text(j1, "a")? == "1"
+        assert json_str_text(j1, "b")? == "x"
+        match json_child(j1, "nested")? {
+            .Object { .. } => (),
+            _ => assert false,
+        }
+        match got[0u64][2u64].clone() {
+            Value.Json(_) => (),
+            _ => assert false,
+        }
+        assert got[1u64][2u64] is Value.Null
+        match got[0u64][3u64].clone() {
+            Value.Array(items) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        let jt1: std.json.Value = got[0u64][4u64].clone().into_type<std.json.Value>()?
+        assert json_number_text(jt1, "x")? == "7"
+        assert json_str_text(jt1, "y")? == "hi"
+        let jt2: std.json.Value = got[1u64][4u64].clone().into_type<std.json.Value>()?
+        assert json_number_text(jt2, "x")? == "8"
+        assert json_str_text(jt2, "y")? == ""
+        match got[0u64][5u64].clone() {
+            Value.Map(entries) => {
+                assert entries.len() == 1u64
+                match entries[0u64].1.clone() {
+                    Value.Json(text) => {
+                        let q: std.json.Value = Value.Json(move text).into_type<std.json.Value>()?
+                        assert json_number_text(q, "q")? == "2"
+                    }
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        match got[0u64][6u64].clone() {
+            Value.Tuple(items) => {
+                assert items.len() == 2u64
+                assert items[1u64] == Value.UInt(9u64)
+                assert items[0u64] is Value.Json(_)
+            }
+            _ => assert false,
+        }
+        match got[0u64][7u64].clone() {
+            Value.Tuple(items) => {
+                assert items.len() == 2u64
+                let a: std.json.Value = items[0u64].clone().into_type<std.json.Value>()?
+                let b: std.json.Value = items[1u64].clone().into_type<std.json.Value>()?
+                assert json_number_text(a, "a")? == "1"
+                assert json_number_text(b, "b")? == "2"
+            }
+            _ => assert false,
+        }
+        match got[0u64][8u64].clone() {
+            Value.Array(items) => {
+                assert items.len() == 2u64
+                assert items[0u64] is Value.Json(_)
+                assert items[1u64] is Value.Null
+            }
+            _ => assert false,
+        }
+
+        let dom_rows: Vec<ChJsonDomRow> = conn.query_rows<ChJsonDomRow>("SELECT id, j AS payload FROM blood_ch_json ORDER BY id")?
+        assert dom_rows.len() == 2u64
+        assert json_number_text(dom_rows[1u64].payload.clone(), "a")? == "2"
+
+        let param_res: QueryResult = conn.query_params(
+            "SELECT {j:JSON} AS j",
+            [QueryParam { name: "j", value: Value.Json("{\"a\":1}") }],
+        )?
+        let param_rows: Vec<Vec<Value>> = param_res.rows()
+        let pj: std.json.Value = param_rows[0u64][0u64].clone().into_type<std.json.Value>()?
+        assert json_number_text(pj, "a")? == "1"
+
+        let arr_res: QueryResult = conn.query_params(
+            "SELECT {arr:Array(JSON)} AS arr",
+            [QueryParam { name: "arr", value: Value.Array([Value.Json("{\"a\":1}")]) }],
+        )?
+        let arr_rows: Vec<Vec<Value>> = arr_res.rows()
+        match arr_rows[0u64][0u64].clone() {
+            Value.Array(items) => assert items.len() == 1u64 && items[0u64] is Value.Json(_),
+            _ => assert false,
+        }
+
+        let dom_col: Vec<std.json.Value> = conn.query("SELECT j FROM blood_ch_json ORDER BY id")?.column_typed<std.json.Value>("j")?
+        assert dom_col.len() == 2u64 && json_number_text(dom_col[0u64], "a")? == "1"
+
+        let cfg_lz4: Config = Config.from_url(url)?
+        cfg_lz4.compression = Compression.Lz4
+        let conn_lz4: Conn = connect(cfg_lz4)?
+        defer conn_lz4.close()
+        let lz_rows: Vec<ChJsonDomRow> = conn_lz4.query_rows<ChJsonDomRow>("SELECT id, j AS payload FROM blood_ch_json ORDER BY id")?
+        assert lz_rows.len() == 2u64 && json_number_text(lz_rows[0u64].payload, "a")? == "1"
+        let lz_jt: QueryResult = conn_lz4.query("SELECT tjj, aj FROM blood_ch_json WHERE id = 1")?
+        let lz_got: Vec<Vec<Value>> = lz_jt.rows()
+        assert lz_got.len() == 1u64
+        match lz_got[0u64][0u64].clone() {
+            Value.Tuple(items) => assert items.len() == 2u64 && items[0u64] is Value.Json(_) && items[1u64] is Value.Json(_),
+            _ => assert false,
+        }
+        match lz_got[0u64][1u64].clone() {
+            Value.Array(items) => assert items.len() == 2u64 && items[0u64] is Value.Json(_) && items[1u64] is Value.Null,
+            _ => assert false,
+        }
+
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json")?
     }
 }

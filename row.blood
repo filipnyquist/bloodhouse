@@ -1,0 +1,287 @@
+/// Compile-time `@derive(clickhouse.Row)` row decoder and typed result helpers.
+namespace clickhouse;
+
+/// Field attribute keys accepted by `@clickhouse.Row(...)`.
+/// - `column`: map the field to a differently named ClickHouse column.
+/// - `json`: decode a JSON-text value into a `std.Json` type instead of `FromValue`.
+pub struct RowAttrs {
+    pub column: str = "",
+    pub json: bool = false,
+}
+
+/// Typed row decoder derived with `@derive(clickhouse.Row)`.
+///
+/// `columns()` returns the requested ClickHouse column names in field order.
+/// `from_columns(cols)` consumes those columns (one `Vec<Value>` per field in the same order)
+/// and builds one row per index without cloning cell values.
+@deriver(
+    clickhouse.derive_row,
+    attrs: clickhouse.RowAttrs,
+    uses: [
+        std.Vec,
+        clickhouse.internal.value_into,
+        clickhouse.internal.json_into,
+        clickhouse.internal.row_check_columns,
+        clickhouse.internal.row_common_len,
+        clickhouse.internal.row_pop_at,
+    ],
+)
+pub trait Row {
+    fn columns() -> Vec<str>;
+    fn from_columns(move cols: Vec<Vec<Value>>) -> Vec<Self> fails { Error };
+}
+
+/// Converts one owned cell value into `T` through [[FromValue]].
+@inline
+pub fn clickhouse.internal.value_into<T: FromValue>(move v: Value) -> T fails { Error } {
+    match T.from_value(move v) {
+        .Ok(x) => x,
+        .Err(e) => fail e,
+    }
+}
+
+/// Decodes one owned JSON cell value into any `std.Json` type.
+@inline
+pub fn clickhouse.internal.json_into<T: std.Json>(move v: Value) -> T fails { Error } {
+    let text: str = match move v {
+        .Json(s) => s,
+        .Str(s) => s,
+        _ => fail Error.TypeMismatch("expected JSON value for @clickhouse.Row(json: true)"),
+    };
+    let parsed: Result<T, std.json.Bad> = try { .Ok(std.json.decode<T>(text)?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(x) => x,
+        .Err(bad) => fail Error.TypeMismatch("invalid JSON: ${std.json.Bad.format(bad)}"),
+    }
+}
+
+/// Verifies the block supplied exactly one column per struct field.
+pub fn clickhouse.internal.row_check_columns(cols: Vec<Vec<Value>>, expected: u64) fails { Error } {
+    if cols.len() != expected {
+        fail Error.TypeMismatch("row expects ${expected} columns, got ${cols.len()}")
+    }
+}
+
+/// Returns the row count shared by every column, failing if lengths differ.
+pub fn clickhouse.internal.row_common_len(cols: Vec<Vec<Value>>) -> u64 fails { Error } {
+    if cols.len() == 0u64 { return 0u64 }
+    let n: u64 = cols[0u64].len()
+    for ci in 1u64..cols.len() {
+        if cols[ci].len() != n {
+            fail Error.TypeMismatch("row columns have different lengths")
+        }
+    }
+    n
+}
+
+/// Removes and returns the last cell of column `ci` (rows are consumed back-to-front so each
+/// move is O(1); the decoded row list is reversed afterwards).
+pub fn clickhouse.internal.row_pop_at(mut cols: Vec<Vec<Value>>, ci: u64) -> Value {
+    match cols[ci].try_pop() {
+        .Some(v) => move v,
+        .None => Value.Null,
+    }
+}
+
+priv fn row_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn row_field_attrs(f: std.meta.Field) -> (str, bool) fails { std.meta.Refused } {
+    for i in 0u64..f.attrs.len() {
+        let Option.Some(a) = f.attrs.get_view(i) else { continue }
+        if a.key != "column" && a.key != "json" {
+            fail row_refuse(f.name, "unknown @clickhouse.Row attribute key `${a.key}`")
+        }
+    }
+    let col: str = try {
+        let has_col = std.meta.has_attr(f.attrs, "column")?
+        if has_col {
+            let v: str = std.meta.attr_str(f.attrs, "column", "")?
+            if v.len() == 0u64 {
+                fail row_refuse(f.name, "@clickhouse.Row(column: ...) must not be empty")
+            }
+            v
+        } else {
+            f.name.clone()
+        }
+    } catch {
+        std.meta.Refused { field, reason } => {
+            let owner = if field == "" { f.name.clone() } else { field }
+            fail row_refuse(owner, reason)
+        }
+    }
+    let is_json: bool = try {
+        if std.meta.has_attr(f.attrs, "json")? {
+            std.meta.attr_bool(f.attrs, "json")?
+        } else {
+            false
+        }
+    } catch {
+        std.meta.Refused { field, reason } => {
+            let owner = if field == "" { f.name.clone() } else { field }
+            fail row_refuse(owner, reason)
+        }
+    }
+    (col, is_json)
+}
+
+priv fn row_from_columns_sig(s: std.meta.Schema) -> std.meta.FnSig fails { std.meta.Refused } {
+    let fns = std.meta.trait_fns(s)?
+    for sig in fns {
+        if sig.name == "from_columns" { return sig.clone() }
+    }
+    fail row_refuse("", "clickhouse.Row requires from_columns")
+}
+
+priv fn build_row_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => {
+            fail row_refuse("", "clickhouse.Row cannot be derived for a linear struct")
+        }
+        _ => fail row_refuse("", "clickhouse.Row can only be derived for a non-linear struct"),
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail row_refuse("", "clickhouse.Row requires a struct with named fields")
+    }
+    let sig: std.meta.FnSig = row_from_columns_sig(s)?
+    if sig.params.len() != 1u64 {
+        fail row_refuse("", "clickhouse.Row from_columns must take one parameter")
+    }
+    let cols_ty: std.meta.Ty = sig.params[0u64].ty
+    let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
+    let into_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.value_into")?
+    let json_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.json_into")?
+    let check_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_check_columns")?
+    let common_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_common_len")?
+    let pop_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_pop_at")?
+
+    let b = std.meta.builder(s)
+    let cols_local: std.meta.Expr = std.meta.local(mut b, "row_cols")
+    let col_names: Vec<str> = Vec.with_capacity<str>(fields.len())
+    let inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(fields.len())
+    for i in 0u64..fields.len() {
+        let f = fields[i].clone()
+        if f.refined is Option.Some { .. } {
+            fail row_refuse(f.name, "refined fields are not supported by clickhouse.Row")
+        }
+        let (col_name, is_json) = row_field_attrs(f)?
+        for prev in 0u64..col_names.len() {
+            if col_names[prev] == col_name {
+                fail row_refuse(f.name, "duplicate clickhouse.Row column name `${col_name}`")
+            }
+        }
+        col_names.push(col_name.clone())
+        let col_lit: std.meta.Expr = std.meta.u64_lit(mut b, i)
+        let pop_call: std.meta.Expr = quote { $pop_fn(mut $cols_local, $col_lit) }
+        let decoded: std.meta.Expr = if is_json {
+            let call: std.meta.Expr = quote { $json_fn::<$(f.ty)>(move $pop_call) }
+            quote { $call? }
+        } else {
+            let call: std.meta.Expr = quote { $into_fn::<$(f.ty)>(move $pop_call) }
+            quote { $call? }
+        }
+        inits.push(std.meta.FieldInit { name: f.name, value: decoded })
+    }
+
+    let col_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(col_names.len())
+    for name in col_names {
+        col_exprs.push(quote { $name })
+    }
+    let cols_body: std.meta.Expr = quote { [..$col_exprs] }
+
+    let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let vec_self: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [self_ty] })
+    let record: std.meta.Expr = std.meta.quote_record(mut b, s.target, inits)
+    let p0: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let nfields: std.meta.Expr = std.meta.u64_lit(mut b, fields.len())
+
+    let body_inner: std.meta.Expr = quote {
+        $check_fn($cols_local, $nfields)?;
+        let nrows: u64 = $common_fn($cols_local)?;
+        let out: $(vec_self) = [];
+        std.Vec.reserve(mut out, nrows);
+        let idx: u64 = 0u64;
+        while idx < nrows {
+            std.Vec.push(mut out, $record);
+            idx = idx + 1u64;
+        }
+        std.Vec.reverse(mut out);
+        out
+    };
+    let body: std.meta.Expr = std.meta.let_expr(mut b, "row_cols", cols_ty, quote { move $p0 }, body_inner)
+
+    let fns: Vec<std.meta.ImplFn> = Vec.with_capacity<std.meta.ImplFn>(2u64)
+    fns.push(std.meta.ImplFn { name: "columns", overflow: std.meta.OverflowMode.Default, body: cols_body })
+    fns.push(std.meta.ImplFn { name: "from_columns", overflow: std.meta.OverflowMode.Default, body })
+    std.meta.emit(b, fns)
+}
+
+/// Deriver entry point referenced by `@deriver(clickhouse.derive_row, ...)` on [[Row]].
+@budget(max_steps: 500000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_row_impl(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+// ── Typed result helpers ────────────────────────────────────────────────────
+
+/// Consumes `b` and decodes every row into `T`, moving cell values without cloning.
+/// Resolves `T.columns()` once against the block's columns; missing or duplicate columns fail
+/// with `Error.TypeMismatch`.
+pub fn Block.rows_typed<T: Row>(move b: Block) -> Vec<T> fails { Error } {
+    let wanted: Vec<str> = T.columns()
+    let Block { columns } = move b
+    let selected: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(wanted.len())
+    for wi in 0u64..wanted.len() {
+        let want: str = wanted[wi]
+        let found: Option<u64> = .None
+        for ci in 0u64..columns.len() {
+            if columns[ci].name == want {
+                found = .Some(ci)
+                break
+            }
+        }
+        let Option.Some(ci) = found else {
+            fail Error.TypeMismatch("column not found: ${want}")
+        }
+        let Option.Some(col) = columns.try_remove(ci) else {
+            fail Error.TypeMismatch("column not found: ${want}")
+        }
+        let Column { name: _, type_name: _, data } = move col
+        selected.push(move data)
+    }
+    T.from_columns(move selected)?
+}
+
+/// Consumes `r` and decodes every row across all blocks into `T`.
+pub fn QueryResult.rows_typed<T: Row>(move r: QueryResult) -> Vec<T> fails { Error } {
+    let QueryResult { columns: _, blocks, progress: _, profile: _ } = move r
+    let out: Vec<T> = Vec.new<T>()
+    for block in move blocks {
+        let rows: Vec<T> = block.rows_typed<T>()?
+        for row in move rows { out.push(move row) }
+    }
+    out
+}
+
+/// Runs `sql` and decodes its rows into `T`.
+pub fn Conn.query_rows<T: Row>(mut c: Conn, sql: str) -> Vec<T> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let r: QueryResult = c.query(sql)?
+    r.rows_typed<T>()?
+}
+
+/// Runs `sql` with server-side parameters and decodes its rows into `T`.
+pub fn Conn.query_rows_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam]) -> Vec<T> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let r: QueryResult = c.query_params(sql, params)?
+    r.rows_typed<T>()?
+}

@@ -2,8 +2,8 @@
 namespace clickhouse
 
 /// Converts a decoded [[Value]] into a requested Rust-like scalar or collection type.
-/// Implemented for integers, floats, `bool`, `str`, `Vec<u8>`, `Option<T>`, `Vec<T>`, and
-/// [[Value]] itself.
+/// Implemented for integers, floats, `bool`, `str` (String/Bytes/Json), `Option<T>`, `Vec<T>`
+/// (Array), `std.json.Value`, and [[Value]] itself.
 pub trait FromValue {
     fn from_value(move v: Value) -> Result<Self, Error>;
 }
@@ -126,6 +126,7 @@ impl FromValue for str {
     fn from_value(move v: Value) -> Result<str, Error> {
         match move v {
             .Str(s) => Result.Ok(move s),
+            .Json(s) => Result.Ok(move s),
             .Bytes(b) => {
                 let parsed: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(b.view_of())?) } catch { e => .Err(e) }
                 match parsed {
@@ -138,12 +139,49 @@ impl FromValue for str {
     }
 }
 
-/// Consumes a String/Bytes value into raw bytes.
+/// Consumes a String/Bytes/Json value into raw bytes.
 pub fn Value.into_bytes(move v: Value) -> Result<Vec<u8>, Error> {
     match move v {
         .Bytes(b) => Result.Ok(move b),
         .Str(s) => Result.Ok(std.bytes.of_str(s)),
+        .Json(s) => Result.Ok(std.bytes.of_str(s)),
         _ => Result.Err(Error.TypeMismatch("expected String/Bytes for raw bytes")),
+    }
+}
+
+/// Builds a JSON-typed [[Value]] from any `std.Json` value (for example a `@derive(std.Json)`
+/// struct or a [[std.json.Value]] DOM), using `std.json.encode`.
+pub fn Value.from_json<T: std.Json>(x: T) -> Value {
+    Value.Json(std.json.encode(x))
+}
+
+/// Decodes a [[Value.Json]] (or text [[Value.Str]]) as `T: std.Json`.
+/// Fails with `Error.TypeMismatch` when the value is not JSON or the text does not match `T`.
+pub fn Value.into_json<T: std.Json>(move v: Value) -> Result<T, Error> {
+    let text: str = match move v {
+        .Json(s) => s,
+        .Str(s) => s,
+        _ => return Result.Err(Error.TypeMismatch("expected JSON for into_json")),
+    };
+    let parsed: Result<T, std.json.Bad> = try { .Ok(std.json.decode<T>(text)?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(x) => Result.Ok(move x),
+        .Err(bad) => Result.Err(Error.TypeMismatch("invalid JSON: ${std.json.Bad.format(bad)}")),
+    }
+}
+
+impl FromValue for std.json.Value {
+    fn from_value(move v: Value) -> Result<std.json.Value, Error> {
+        let text: str = match move v {
+            .Json(s) => s,
+            .Str(s) => s,
+            _ => return Result.Err(Error.TypeMismatch("expected JSON for std.json.Value")),
+        };
+        let parsed: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.decode<std.json.Value>(text)?) } catch { e => .Err(e) }
+        match parsed {
+            .Ok(x) => Result.Ok(move x),
+            .Err(bad) => Result.Err(Error.TypeMismatch("invalid JSON: ${std.json.Bad.format(bad)}")),
+        }
     }
 }
 

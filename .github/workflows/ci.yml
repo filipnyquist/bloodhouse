@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.22"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          clang --version | head -n 1
+
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Unit tests (offline)
+        run: blood test
+
+      - name: Start ClickHouse (plain and TLS)
+        run: |
+          docker run -d --name ch-plain \
+            -e CLICKHOUSE_USER=blood \
+            -e CLICKHOUSE_PASSWORD=blood \
+            -p 127.0.0.1:19000:9000 \
+            -p 127.0.0.1:19023:8123 \
+            clickhouse/clickhouse-server:26.12
+
+          certs="$RUNNER_TEMP/ch-certs"
+          mkdir -p "$certs"
+          cd "$certs"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout ca.key -out ca.crt -days 1 -subj "/CN=Blood CI CA" >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout server.key -out server.csr -subj "/CN=localhost" >/dev/null 2>&1
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -out server.crt -days 1 -extfile ext.cnf >/dev/null 2>&1
+          chmod 644 server.key server.crt ca.crt
+          cat > tls.xml <<'XML'
+          <clickhouse>
+              <tcp_port_secure>9440</tcp_port_secure>
+              <openSSL>
+                  <server>
+                      <certificateFile>/etc/clickhouse-server/certs/server.crt</certificateFile>
+                      <privateKeyFile>/etc/clickhouse-server/certs/server.key</privateKeyFile>
+                      <verificationMode>none</verificationMode>
+                      <cacheSessions>true</cacheSessions>
+                      <disableProtocols>sslv2,sslv3</disableProtocols>
+                      <preferServerCiphers>true</preferServerCiphers>
+                  </server>
+              </openSSL>
+          </clickhouse>
+          XML
+          docker run -d --name ch-tls \
+            -e CLICKHOUSE_USER=blood \
+            -e CLICKHOUSE_PASSWORD=blood \
+            -p 127.0.0.1:19440:9440 \
+            -v "$certs:/etc/clickhouse-server/certs:ro" \
+            -v "$certs/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro" \
+            clickhouse/clickhouse-server:26.12
+
+          for i in $(seq 1 60); do
+            if curl -sf -u blood:blood http://127.0.0.1:19023/ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf -u blood:blood http://127.0.0.1:19023/ping >/dev/null
+
+          for i in $(seq 1 60); do
+            if timeout 1 bash -c '</dev/tcp/127.0.0.1/19440' 2>/dev/null; then
+              sleep 2
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Integration tests (plain and TLS)
+        env:
+          CLICKHOUSE_TEST_URL: clickhouse://blood:blood@127.0.0.1:19000/default
+          CLICKHOUSE_TEST_TLS_URL: clickhouses://blood:blood@localhost:19440/default
+          CLICKHOUSE_TEST_CA: ${{ runner.temp }}/ch-certs/ca.crt
+        run: blood test
+
+      - name: Dump ClickHouse logs on failure
+        if: failure()
+        run: |
+          docker logs ch-plain 2>&1 | tail -n 50 || true
+          docker logs ch-tls 2>&1 | tail -n 50 || true

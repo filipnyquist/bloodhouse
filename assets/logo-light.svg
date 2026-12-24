@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="180" viewBox="0 0 760 180" role="img" aria-labelledby="title desc">
+  <title id="title">bloodhouse</title>
+  <desc id="desc">A blood drop containing columnar data bars, next to the word bloodhouse and the subtitle ClickHouse native protocol client for Blood.</desc>
+  <defs>
+    <linearGradient id="drop" x1="24" y1="24" x2="132" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff5d7a"/>
+      <stop offset="0.55" stop-color="#d81b4a"/>
+      <stop offset="1" stop-color="#8f0b2f"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="40" y1="40" x2="100" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path d="M78 14c0 0 56 62 56 98a56 56 0 1 1-112 0C22 76 78 14 78 14Z" fill="url(#drop)"/>
+    <path d="M58 62c-12 16-18 31-18 48" fill="none" stroke="url(#sheen)" stroke-width="10" stroke-linecap="round"/>
+    <rect x="50" y="104" width="14" height="28" rx="5" fill="#fff" fill-opacity="0.94"/>
+    <rect x="71" y="88" width="14" height="44" rx="5" fill="#fff" fill-opacity="0.94"/>
+    <rect x="92" y="96" width="14" height="36" rx="5" fill="#fff" fill-opacity="0.94"/>
+  </g>
+  <text x="162" y="100" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-2" fill="#111827">bloodhouse</text>
+  <text x="166" y="138" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="500" letter-spacing="0.2" fill="#6b7280">ClickHouse native protocol client for Blood</text>
+</svg>

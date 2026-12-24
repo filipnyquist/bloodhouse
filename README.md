@@ -1,4 +1,17 @@
-# bloodhouse
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="bloodhouse" width="560">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/filipnyquist/bloodhouse/actions/workflows/ci.yml"><img src="https://github.com/filipnyquist/bloodhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/filipnyquist/bloodhouse?style=flat-square" alt="MIT license"></a>
+  <a href="https://github.com/filipnyquist/bloodhouse/releases"><img src="https://img.shields.io/github/v/tag/filipnyquist/bloodhouse?sort=semver&style=flat-square" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/Blood-0.0.22-d81b4a?style=flat-square" alt="Blood 0.0.22">
+  <img src="https://img.shields.io/badge/ClickHouse-native%20TCP-0ea5e9?style=flat-square" alt="ClickHouse native protocol">
+</p>
 
 ClickHouse native protocol client for [Blood](https://github.com/anomalyco/blood) (`namespace clickhouse`).
 
@@ -41,7 +54,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.5.0 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.6.0 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -54,7 +67,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.5.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.6.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -401,42 +414,45 @@ connection:
 
 | Operation | `Compression.None` | `Compression.Lz4` | `Compression.Zstd` |
 |---|---|---|---|
-| `INSERT` 200,000 rows (25 blocks of 8,192) | 105 ms (~1.90M rows/s) | 66 ms (~3.03M rows/s) | 89 ms (~2.25M rows/s) |
-| `SELECT` 200,000 rows × 4 cols (`ORDER BY id`) | 345 ms (~580k rows/s) | 41 ms (~4.88M rows/s) | 40 ms (~5.00M rows/s) |
-| 2,000 × `SELECT 1, 'hello'` (small-query latency) | 1,230 ms (~615 µs/query) | 1,517 ms (~759 µs/query) | 1,361 ms (~681 µs/query) |
+| `INSERT` 200,000 rows (25 blocks of 8,192) | 47 ms (~4.20M rows/s) | 52 ms (~3.80M rows/s) | 163 ms (~1.22M rows/s) |
+| `SELECT` 200,000 rows × 4 cols (`ORDER BY id`) | 17 ms (~11.7M rows/s) | 32 ms (~6.15M rows/s) | 33 ms (~5.95M rows/s) |
+| `SELECT 1, 'hello'` (single connection) | ~399 µs/query | — | — |
 
-Compression pays off on bulk transfers (the select above becomes ~8.5× faster over loopback);
-for many tiny queries the uncompressed path avoids per-query framing overhead, so the default
-stays `Compression.None`. Enable `.Lz4` (or `.Zstd`), or pass `compression=lz4` in the URL, for
-scans and bulk inserts.
+Over loopback after the read-prefetch optimization, uncompressed transfers are faster because
+wire bytes are cheap and compression adds CPU; over real networks LZ4/ZSTD reduce bandwidth. The
+default stays `Compression.None`; enable `.Lz4`/`.Zstd` or `compression=lz4` for bandwidth-bound
+links.
 
 ### Pool and streaming
 
-Pool acquire/release overhead (no query) and pooled `SELECT 1` throughput, 16 connections,
-`ENGINE = Memory`, shared host:
+Pool acquire/release overhead (no query) and pooled `SELECT 1` throughput:
 
 | Workload | Throughput | Wall time/op |
 |---|---|---|
-| `Pool.acquire` + `release` (no probe) | ~484k ops/s | ~2.1 µs |
+| `Pool.acquire` + `release` (no probe, 16 tasks) | ~484k ops/s | ~2.1 µs |
 | `Pool.acquire` + `release` (`test_on_checkout = true`) | ~259k ops/s | ~3.9 µs |
-| Pooled `SELECT 1` (pool 16, 16 tasks, no probe) | ~18k queries/s | ~53 µs |
-| Pooled `SELECT 1` (probe on) | ~17k queries/s | ~57 µs |
+| Pooled `SELECT 1` (pool 16, 16 tasks) | ~25.6k queries/s | ~39 µs |
 
 Streaming query/insert, 300,000 rows × 3 columns (`UInt64`, `String`, `Float64`) or
 `SELECT number FROM numbers(1000000)`:
 
 | Operation | Result | Allocations |
 |---|---|---|
-| Buffered `query` (300k rows) | ~529 ms (~566k rows/s) | 138 allocs, 28.8 MB |
-| `query_each_block` columnar callback (300k rows) | ~487 ms (~616k rows/s) | 136 allocs, 28.8 MB |
-| `query_each_block` + `Block.rows()` (300k rows) | ~433 ms (~692k rows/s) | — |
-| Streaming 1M `UInt64` rows columnar | ~407 ms (~2.46M rows/s) | — |
-| Early cancel of 1M-row query after first 1,000-row block | drains 999 blocks in ~15 ms | 1 block delivered |
-| `insert_rows` 300k rows | ~43–46 ms (~6.5–6.9M rows/s) | 1,490 allocs, 29.0 MB |
-| `insert_from` callback 300k rows | ~94–112 ms (~2.7–3.2M rows/s) | 301,501 allocs, 61.0 MB (callback row Vecs) |
+| Buffered `query` (300k rows × 3) | 26 ms (~11.3M rows/s) | 138 allocs, 28.8 MB |
+| `query_each_block` columnar callback (300k × 3) | 22 ms (~13.1M rows/s) | 136 allocs, 28.8 MB |
+| Streaming 1M `UInt64` rows columnar | 14 ms (~68.3M rows/s) | — |
+| Early cancel of 1M-row query after first 1,000-row block | drains 999 blocks in ~5 ms | 1 block delivered |
+| `insert_rows` 300k rows × 3 | ~43–52 ms (~5.7–6.9M rows/s) | 1,490 allocs, 29.0 MB |
+| `insert_from` callback 300k rows × 3 | ~66–94 ms (~3.2–4.5M rows/s) | ~301.5k allocs, 61.0 MB (callback row Vecs) |
 
-Optimizations from the benchmark round:
+Optimizations from the benchmark rounds:
 
+- **Buffered read prefetch:** `conn_need`/`raw_need` now request at least 64 KiB per `recv`
+  instead of the exact next field size, eliminating one tiny read syscall per scalar value. This
+  was the dominant bottleneck: 1M-row streaming scans went from ~407 ms to **~14 ms**, 300k × 3
+  buffered queries from ~529 ms to **~26 ms**, single-connection small queries from ~615 µs to
+  **~399 µs**, early-cancel drain from ~15 ms to **~5 ms**, and `insert_from` from ~94 ms to
+  **~66 ms**.
 - **Single-allocation String decoding:** `read_string_value` turns the receive-buffer view
   directly into an owned `str` (or `Bytes` on invalid UTF-8) instead of copying through a
   temporary `Vec<u8>`. For 300k short strings, decoding allocations dropped from ~300,256 to
@@ -446,12 +462,12 @@ Optimizations from the benchmark round:
   encoding matches borrowed values instead of cloning. `insert_rows` 300k rows dropped from
   ~301k allocations / ~73 ms to ~1.5k allocations / ~46 ms.
 - **Move-transposed streaming inserts:** `insert_from` moves each callback row's values
-  directly into per-column buffers (no row chunk storage or per-cell clone), so library-side
-  allocation stays in the column vectors.
+  directly into per-column buffers (no row chunk storage or per-cell clone); columnar
+  `insert_columns_from` skips row transposition entirely.
 - **Cancel skip-drain:** after a streaming callback returns `false`, `Conn` sends `Cancel` and
   skips remaining `Data` blocks by walking their wire layout (`skip_block`/`skip_column`)
   without decoding values; compressed blocks are skipped through the decompression path. A
-  1M-row query cancelled after one 1,000-row block drains in ~15 ms and the connection remains
+  1M-row query cancelled after one 1,000-row block drains in ~5 ms and the connection remains
   reusable, including across compressed frames and all supported column types.
 
 The client decodes every cell into an owned `Value`; for large scans prefer
@@ -474,3 +490,8 @@ payload
 `compression.blood` frames payloads with `pkg/lz4` raw blocks or `std.compress.zstd` frames, and
 `bigint.blood` provides the fixed-width decimal/int serialization used by Decimals and
 128/256-bit integers.
+
+## License
+
+MIT © 2026 Filip Nyquist. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
+(CityHash 1.0.2 and Blood).

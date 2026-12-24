@@ -154,8 +154,9 @@ priv fn conn_need(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.sy
         conn_compact(mut c)
         let have: u64 = c.rx.len() - c.pos
         let want: u64 = n - have
+        let request: u64 = std.num.max<u64>(want, READ_BUFFER_LIMIT)
         let deadline: u64 = compute_deadline_ns(c.timeout_ms)
-        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.rx, want, deadline, "timed out reading from ClickHouse server")?
+        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.rx, request, deadline, "timed out reading from ClickHouse server")?
         if got == 0u64 {
             c.closed = true
             fail Error.Io("unexpected EOF from ClickHouse server")
@@ -190,8 +191,9 @@ priv fn raw_need(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys
         raw_compact(mut c)
         let have: u64 = c.raw_rx.len() - c.raw_pos
         let want: u64 = n - have
+        let request: u64 = std.num.max<u64>(want, READ_BUFFER_LIMIT)
         let deadline: u64 = compute_deadline_ns(c.timeout_ms)
-        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.raw_rx, want, deadline, "timed out reading from ClickHouse server")?
+        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.raw_rx, request, deadline, "timed out reading from ClickHouse server")?
         if got == 0u64 {
             c.closed = true
             fail Error.Io("unexpected EOF from ClickHouse server")

@@ -41,10 +41,12 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.4.0
+blood pkg add github:filipnyquist/bloodhouse@v0.4.0 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
-Paste the printed lines into `package.blood`, or write them by hand:
+The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
+`--name clickhouse`. The first run prints the `Dep` plus the `Grant` lines below; paste them
+into `package.blood` (or write the manifest by hand) and run `blood pkg lock`:
 
 ```blood
 Package {

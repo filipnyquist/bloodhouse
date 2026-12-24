@@ -99,6 +99,7 @@ pub linear struct Conn {
     priv raw_pos: u64,
     priv dec: std.bytes.Bytes,
     priv dec_pos: u64,
+    priv skip_blocks: bool,
     priv closed: bool,
     pub server: ServerInfo,
     pub revision: u64,
@@ -299,6 +300,16 @@ priv fn read_compressed_block(mut c: Conn) -> Block needs { std.sys.Net, std.sys
     }
 }
 
+priv fn read_compressed_skip(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin_compressed(mut c)
+    let res: Result<(), Error> = try { skip_block(mut c)?; .Ok(()) } catch { e => .Err(e) }
+    end_compressed(mut c)
+    match res {
+        .Ok(()) => (),
+        .Err(e) => fail e,
+    }
+}
+
 /// Appends a `Data` packet carrying `block` (compressed when configured) to `c.tx`.
 priv fn write_data_block(mut c: Conn, block: Block) fails { Error } {
     put_varint(mut c.tx, CLIENT_DATA)
@@ -413,6 +424,23 @@ priv fn read_varint(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll, std.s
     result
 }
 
+priv fn read_string_value(mut c: Conn) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let n: u64 = read_varint(mut c)?
+    if n > MAX_FIELD_BYTES { fail Error.Protocol("string field too large: ${n} bytes") }
+    if n == 0u64 { return Value.Str("") }
+    conn_need(mut c, n)?
+    let out: Value = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + n)
+        let parsed: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(view)?) } catch { e => .Err(e) }
+        match parsed {
+            .Ok(s) => Value.Str(move s),
+            .Err(_) => Value.Bytes(std.slice.to_vec(view)),
+        }
+    }
+    c.pos += n
+    out
+}
+
 priv fn read_str(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let n: u64 = read_varint(mut c)?
     if n > MAX_FIELD_BYTES { fail Error.Protocol("string field too large: ${n} bytes") }
@@ -475,6 +503,118 @@ priv fn read_profile_info(mut c: Conn) -> ProfileInfo needs { std.sys.Net, std.s
     p
 }
 
+// ── Skipping decoded blocks (cancel drain fast path) ───────────────────────
+
+priv fn skip_bytes(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let remaining: u64 = n
+    while remaining > 0u64 {
+        let chunk: u64 = std.num.min<u64>(remaining, READ_BUFFER_LIMIT)
+        conn_need(mut c, chunk)?
+        let avail: u64 = c.rx.len() - c.pos
+        let take: u64 = std.num.min<u64>(remaining, avail)
+        c.pos += take
+        remaining -= take
+        conn_compact(mut c)
+    }
+}
+
+priv fn skip_column(mut c: Conn, spec: TypeSpec, n: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    match spec {
+        .UInt8 | .Int8 | .Bool | .Nothing | .Enum8 { pairs: _ } => skip_bytes(mut c, n)?,
+        .UInt16 | .Int16 | .Date | .Enum16 { pairs: _ } => skip_bytes(mut c, n * 2u64)?,
+        .UInt32 | .Int32 | .Float32 | .Date32 | .DateTime | .IPv4 => skip_bytes(mut c, n * 4u64)?,
+        .UInt64 | .Int64 | .Float64 | .DateTime64 { scale: _ } => skip_bytes(mut c, n * 8u64)?,
+        .Uuid => skip_bytes(mut c, n * 16u64)?,
+        .IPv6 => skip_bytes(mut c, n * 16u64)?,
+        .Int128 | .UInt128 => skip_bytes(mut c, n * 16u64)?,
+        .Int256 | .UInt256 => skip_bytes(mut c, n * 32u64)?,
+        .FixedString { width } => skip_bytes(mut c, n * width)?,
+        .Decimal { width, scale: _ } => skip_bytes(mut c, n * width.to_u64())?,
+        .String => {
+            for _ in 0u64..n {
+                let len: u64 = read_varint(mut c)?
+                skip_bytes(mut c, len)?
+            }
+        }
+        .Nullable { inner } => {
+            skip_bytes(mut c, n)?
+            skip_column(mut c, inner.view().to_owned(), n)?
+        }
+        .Array { inner } => {
+            if n > 0u64 {
+                skip_bytes(mut c, (n - 1u64) * 8u64)?
+                let total: u64 = read_u64(mut c)?
+                skip_column(mut c, inner.view().to_owned(), total)?
+            }
+        }
+        .LowCardinality { inner } => {
+            let _version: u64 = read_u64(mut c)?
+            let ser: u64 = read_u64(mut c)?
+            let index_size: u64 = read_u64(mut c)?
+            let inner_spec: TypeSpec = inner.view().to_owned()
+            if inner_spec is .Nullable { inner: box } {
+                skip_column(mut c, box.view().to_owned(), index_size)?
+            } else {
+                skip_column(mut c, inner_spec, index_size)?
+            }
+            let _num_keys: u64 = read_u64(mut c)?
+            let key_type: u64 = ser & 15u64
+            let key_width: u64 = if key_type == 0u64 { 1u64 }
+                else if key_type == 1u64 { 2u64 }
+                else if key_type == 2u64 { 4u64 }
+                else if key_type == 3u64 { 8u64 }
+                else { fail Error.Protocol("unsupported LowCardinality key type ${key_type}") }
+            skip_bytes(mut c, n * key_width)?
+        }
+        .Tuple { items } => {
+            for t in items {
+                skip_column(mut c, t, n)?
+            }
+        }
+        .Map { key, value } => {
+            if n > 0u64 {
+                skip_bytes(mut c, (n - 1u64) * 8u64)?
+                let total: u64 = read_u64(mut c)?
+                skip_column(mut c, key.view().to_owned(), total)?
+                skip_column(mut c, value.view().to_owned(), total)?
+            }
+        }
+    }
+}
+
+priv fn skip_block(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let field: u64 = read_varint(mut c)?
+        if field == 0u64 { break }
+        if field == 1u64 {
+            let _ = read_u8(mut c)?
+        } else if field == 2u64 {
+            let _ = read_i32(mut c)?
+        } else {
+            fail Error.Protocol("unknown BlockInfo field ${field}")
+        }
+    }
+    let n_cols: u64 = read_varint(mut c)?
+    let n_rows: u64 = read_varint(mut c)?
+    if n_cols > 100_000u64 {
+        fail Error.Protocol("block has too many columns: ${n_cols}")
+    }
+    for _ in 0u64..n_cols {
+        let _name: str = read_str(mut c)?
+        let type_name: str = read_str(mut c)?
+        if c.revision >= REV_CUSTOM_SERIALIZATION {
+            let custom: u8 = read_u8(mut c)?
+            if custom != 0u8 { fail Error.Unsupported("custom/sparse column serialization is not supported") }
+        }
+        if n_rows > 0u64 {
+            let spec: TypeSpec = parse_type_name(type_name)?
+            skip_column(mut c, spec, n_rows)?
+        }
+    }
+}
+
 priv enum Packet {
     Data(Block),
     Exception(ServerError),
@@ -493,6 +633,10 @@ priv fn read_packet(mut c: Conn) -> Packet needs { std.sys.Net, std.sys.Poll, st
     let kind: u64 = read_varint(mut c)?
     if kind == SERVER_DATA {
         if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        if c.skip_blocks {
+            if comp_on(c) { read_compressed_skip(mut c)? } else { skip_block(mut c)? }
+            return .Ignored
+        }
         if comp_on(c) { return .Data(read_compressed_block(mut c)?) }
         return .Data(read_block(mut c)?)
     }
@@ -676,6 +820,7 @@ priv fn finish_connect(config: Config, move transport: Transport) -> Conn needs 
         raw_pos: 0u64,
         dec: std.bytes.Bytes.new(),
         dec_pos: 0u64,
+        skip_blocks: false,
         closed: false,
         server: ServerInfo {},
         revision: CLIENT_REVISION,
@@ -889,6 +1034,7 @@ priv fn stream_query_internal(
                         rows += block.rows_len()
                         if !on_block(block) {
                             stopped_early = true
+                            c.skip_blocks = true
                             put_varint(mut c.tx, CLIENT_CANCEL)
                             conn_flush(mut c)?
                         }
@@ -905,6 +1051,7 @@ priv fn stream_query_internal(
             .Log(_) | .ProfileEvents(_) | .Totals(_) | .Extremes(_) | .Ignored => (),
         }
     }
+    c.skip_blocks = false
     if first_err is .Some(se) { fail Error.Server(se) }
     QuerySummary { columns, blocks, rows, progress, profile, stopped_early }
 }
@@ -1085,15 +1232,28 @@ priv fn insert_from_internal(
     let done: bool = false
     let count: u64 = 0u64
     while !done {
-        let chunk: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(chunk_size)
-        while chunk.len() < chunk_size {
+        let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
+        for ci in 0u64..ncols {
+            cols.push(Column {
+                name: sample.columns[ci].name.clone(),
+                type_name: sample.columns[ci].type_name.clone(),
+                data: Vec.with_capacity<Value>(chunk_size),
+            })
+        }
+        let chunk_count: u64 = 0u64
+        while chunk_count < chunk_size {
             match next_row() {
                 .Some(row) => {
                     if row.len() != ncols {
                         c.closed = true
                         fail Error.TypeMismatch("row has ${row.len()} values, expected ${ncols}")
                     }
-                    chunk.push(move row)
+                    let ci: u64 = 0u64
+                    for v in move row {
+                        cols[ci].data.push(move v)
+                        ci += 1u64
+                    }
+                    chunk_count += 1u64
                     count += 1u64
                 }
                 .None => {
@@ -1102,8 +1262,8 @@ priv fn insert_from_internal(
                 }
             }
         }
-        if chunk.len() > 0u64 {
-            let block: Block = build_insert_block(sample, chunk.view_of())?
+        if chunk_count > 0u64 {
+            let block: Block = Block { columns: cols }
             write_data_block(mut c, block)?
             conn_flush(mut c)?
             recv_profile_events(mut c)?

@@ -41,7 +41,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.3.0
+blood pkg add github:filipnyquist/bloodhouse@v0.4.0
 ```
 
 Paste the printed lines into `package.blood`, or write them by hand:
@@ -52,7 +52,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.3.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.4.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -366,11 +366,12 @@ blood test
 ```
 
 The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_comp_test`,
-`blood_stream_test` and `blood_stream_ins`; exercise every supported type (including Decimals,
-128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`; check query
-parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks); test
-streaming queries with early cancel and callback-driven inserts; and test pooling (warmup,
-reuse, capacity timeout, discard, TLS pools).
+`blood_stream_test`, `blood_stream_ins` and `blood_skip_types`; exercise every supported type
+(including Decimals, 128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`;
+check query parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks);
+test streaming queries with early cancel (including compressed skip-drain across all column
+types) and callback-driven inserts; and test pooling (warmup, reuse, capacity timeout,
+discard, concurrent forked users, TLS pools).
 
 ## Performance
 
@@ -389,9 +390,53 @@ for many tiny queries the uncompressed path avoids per-query framing overhead, s
 stays `Compression.None`. Enable `.Lz4` (or `.Zstd`), or pass `compression=lz4` in the URL, for
 scans and bulk inserts.
 
-The client decodes every cell into an owned `Value`, so string/collection columns allocate per
-value. Results are buffered in `QueryResult.blocks`, so bound large scans with `LIMIT`/filters
-or query only the columns you need.
+### Pool and streaming
+
+Pool acquire/release overhead (no query) and pooled `SELECT 1` throughput, 16 connections,
+`ENGINE = Memory`, shared host:
+
+| Workload | Throughput | Wall time/op |
+|---|---|---|
+| `Pool.acquire` + `release` (no probe) | ~484k ops/s | ~2.1 µs |
+| `Pool.acquire` + `release` (`test_on_checkout = true`) | ~259k ops/s | ~3.9 µs |
+| Pooled `SELECT 1` (pool 16, 16 tasks, no probe) | ~18k queries/s | ~53 µs |
+| Pooled `SELECT 1` (probe on) | ~17k queries/s | ~57 µs |
+
+Streaming query/insert, 300,000 rows × 3 columns (`UInt64`, `String`, `Float64`) or
+`SELECT number FROM numbers(1000000)`:
+
+| Operation | Result | Allocations |
+|---|---|---|
+| Buffered `query` (300k rows) | ~529 ms (~566k rows/s) | 138 allocs, 28.8 MB |
+| `query_each_block` columnar callback (300k rows) | ~487 ms (~616k rows/s) | 136 allocs, 28.8 MB |
+| `query_each_block` + `Block.rows()` (300k rows) | ~433 ms (~692k rows/s) | — |
+| Streaming 1M `UInt64` rows columnar | ~407 ms (~2.46M rows/s) | — |
+| Early cancel of 1M-row query after first 1,000-row block | drains 999 blocks in ~15 ms | 1 block delivered |
+| `insert_rows` 300k rows | ~43–46 ms (~6.5–6.9M rows/s) | 1,490 allocs, 29.0 MB |
+| `insert_from` callback 300k rows | ~94–112 ms (~2.7–3.2M rows/s) | 301,501 allocs, 61.0 MB (callback row Vecs) |
+
+Optimizations from the benchmark round:
+
+- **Single-allocation String decoding:** `read_string_value` turns the receive-buffer view
+  directly into an owned `str` (or `Bytes` on invalid UTF-8) instead of copying through a
+  temporary `Vec<u8>`. For 300k short strings, decoding allocations dropped from ~300,256 to
+  ~136 and allocated bytes from ~38.4 MB to ~28.8 MB.
+- **Zero-intermediate String encoding:** `encode_column` writes `.Str` values straight into the
+  packet buffer via `put_str` instead of building a temporary `Vec<u8>`; Decimal/BigInt/Enum
+  encoding matches borrowed values instead of cloning. `insert_rows` 300k rows dropped from
+  ~301k allocations / ~73 ms to ~1.5k allocations / ~46 ms.
+- **Move-transposed streaming inserts:** `insert_from` moves each callback row's values
+  directly into per-column buffers (no row chunk storage or per-cell clone), so library-side
+  allocation stays in the column vectors.
+- **Cancel skip-drain:** after a streaming callback returns `false`, `Conn` sends `Cancel` and
+  skips remaining `Data` blocks by walking their wire layout (`skip_block`/`skip_column`)
+  without decoding values; compressed blocks are skipped through the decompression path. A
+  1M-row query cancelled after one 1,000-row block drains in ~15 ms and the connection remains
+  reusable, including across compressed frames and all supported column types.
+
+The client decodes every cell into an owned `Value`; for large scans prefer
+`query_each_block` with column access (`b.columns[i].data`) to avoid per-row allocation, and
+bound buffered `QueryResult` scans with `LIMIT`/filters.
 
 ### Compression internals
 

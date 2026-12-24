@@ -699,3 +699,91 @@ test "live TLS pool with explicit roots" {
         assert res.rows()[0u64][0u64] == Value.Str("tls-pool")
     }
 }
+
+test "live compressed streaming cancel drains blocks of every supported column type" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let cfg: Config = Config.from_url(url)?
+        cfg.compression = Compression.Lz4
+        let conn: Conn = connect(cfg)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_skip_types")?
+        let _ = conn.execute("CREATE TABLE blood_skip_types (id UInt8, a UInt16, b Int32, c Float64, d Date32, dt DateTime64(3), uid UUID, e Enum8('x' = 1, 'y' = 2), s String, fs FixedString(4), n Nullable(String), arr Array(UInt32), tup Tuple(UInt8, String), m Map(String, UInt64), lc LowCardinality(String), lcn LowCardinality(Nullable(String)), i128 Int128, dec Decimal(18, 4), ip IPv4, ip6 IPv6) ENGINE = Memory")?
+        let u: [u8; 16] = parse_uuid("00112233-4455-6677-8899-aabbccddeeff") ?? [0u8; 16]
+        let ip6_b: Vec<u8> = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        let rows: Vec<Vec<Value>> = []
+        for i in 0u64..40u64 {
+            rows.push([
+                Value.UInt(i), Value.UInt(1000u64), Value.Int(-5i64), Value.Float(1.5f64),
+                Value.Date(100i32), Value.DateTime64(12345i64), Value.Uuid(u), Value.Str("y"),
+                Value.Str("text-${std.text.show<u64>(i)}"), Value.Str("ab"),
+                Value.Null, Value.Array([Value.UInt(1u64), Value.UInt(2u64)]),
+                Value.Tuple([Value.UInt(7u64), Value.Str("t")]),
+                Value.Map([(Value.Str("k"), Value.UInt(9u64))]),
+                Value.Str("low"), Value.Null,
+                Value.BigInt("-170141183460469231731687303715884105728"),
+                Value.Decimal("12345678901234.5678"),
+                Value.Str("192.168.1.1"), Value.Bytes(ip6_b.clone()),
+            ])
+        }
+        let ins: u64 = conn.insert_rows("INSERT INTO blood_skip_types (id, a, b, c, d, dt, uid, e, s, fs, n, arr, tup, m, lc, lcn, i128, dec, ip, ip6) VALUES", rows)?
+        assert ins == 40u64
+        let calls: u64 = 0u64
+        let summary: QuerySummary = conn.query_each_block_with_settings(
+            "SELECT * FROM blood_skip_types ORDER BY id",
+            [Setting { name: "max_block_size", value: "5" }],
+            |_b: Block| -> bool {
+                calls += 1u64
+                false
+            },
+        )?
+        assert summary.stopped_early && calls == 1u64 && summary.blocks == 1u64
+        let after: QueryResult = conn.query("SELECT count() FROM blood_skip_types")?
+        assert after.rows()[0u64][0u64] == Value.UInt(40u64)
+    }
+}
+
+test "live pool supports concurrent forked users" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let pc: PoolConfig = PoolConfig.from_url(url)?
+        pc.max_size = 3u64
+        pc.min_idle = 1u64
+        pc.acquire_timeout_ms = 5_000u64
+        let pool: Pool = Pool.open(pc)?
+        defer pool.close()
+        let _ = pool.warmup()?
+        let handled: u64 = scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0u64..6u64 {
+                tasks.push_linear(fork {
+                    let ok: u64 = 0u64
+                    for _ in 0u64..50u64 {
+                        let got: Result<Lease, Error> = try { .Ok(pool.acquire()?) } catch { e => .Err(e) }
+                        match move got {
+                            .Err(_) => (),
+                            .Ok(lease) => {
+                                let qr: Result<QueryResult, Error> = try { .Ok(lease.conn.query("SELECT 1")?) } catch { e => .Err(e) }
+                                match move qr {
+                                    .Ok(_) => { pool.release(move lease); ok += 1u64 },
+                                    .Err(_) => pool.discard(move lease),
+                                }
+                            }
+                        }
+                    }
+                    ok
+                })
+            }
+            let sum: u64 = 0u64
+            Vec.drain_with<std.tasks.Task<u64, std.tasks.NoError>>(move tasks) { move t => sum += t.join_ok() }
+            sum
+        }
+        assert handled == 300u64
+        let st: pool.Stats = pool.stats()
+        assert st.in_use == 0u64
+        assert st.misses <= 3u64
+        assert st.idle >= 1u64
+    }
+}

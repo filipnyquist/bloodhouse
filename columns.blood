@@ -172,9 +172,7 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
         }
         .String => {
             for _ in 0u64..n {
-                let len: u64 = read_varint(mut c)?
-                let bytes: Vec<u8> = read_bytes_vec(mut c, len)?
-                out.push(value_from_bytes(move bytes))
+                out.push(read_string_value(mut c)?)
             }
         }
         .FixedString { width } => {
@@ -529,29 +527,49 @@ priv fn pow10(scale: u8) -> i64 {
 
 priv fn encode_bigint_values(mut out: std.bytes.Bytes, vals: [Value], width: u64, signed: bool) fails { Error } {
     for i in 0u64..vals.len() {
-        let text: str = match vals[i].clone() {
-            .BigInt(s) => s,
-            .Str(s) => s,
-            .Int(x) => std.text.show<i64>(x),
-            .UInt(x) => std.text.show<u64>(x),
+        match vals[i] {
+            .BigInt(s) => {
+                let bytes: Vec<u8> = bigint_parse(s, width, signed)?
+                out.push_bytes(bytes.view_of())
+            },
+            .Str(s) => {
+                let bytes: Vec<u8> = bigint_parse(s, width, signed)?
+                out.push_bytes(bytes.view_of())
+            },
+            .Int(x) => {
+                let bytes: Vec<u8> = bigint_parse(std.text.show<i64>(x), width, signed)?
+                out.push_bytes(bytes.view_of())
+            },
+            .UInt(x) => {
+                let bytes: Vec<u8> = bigint_parse(std.text.show<u64>(x), width, signed)?
+                out.push_bytes(bytes.view_of())
+            },
             _ => fail Error.TypeMismatch("expected BigInt or decimal string for integer column"),
         }
-        let bytes: Vec<u8> = bigint_parse(text, width, signed)?
-        out.push_bytes(bytes.view_of())
     }
 }
 
 priv fn encode_decimal_values(mut out: std.bytes.Bytes, vals: [Value], width: u64, scale: u8) fails { Error } {
     for i in 0u64..vals.len() {
-        let text: str = match vals[i].clone() {
-            .Decimal(s) => s,
-            .Str(s) => s,
-            .Int(x) => std.text.show<i64>(x),
-            .UInt(x) => std.text.show<u64>(x),
+        match vals[i] {
+            .Decimal(s) => {
+                let bytes: Vec<u8> = decimal_parse(s, width, scale)?
+                out.push_bytes(bytes.view_of())
+            },
+            .Str(s) => {
+                let bytes: Vec<u8> = decimal_parse(s, width, scale)?
+                out.push_bytes(bytes.view_of())
+            },
+            .Int(x) => {
+                let bytes: Vec<u8> = decimal_parse(std.text.show<i64>(x), width, scale)?
+                out.push_bytes(bytes.view_of())
+            },
+            .UInt(x) => {
+                let bytes: Vec<u8> = decimal_parse(std.text.show<u64>(x), width, scale)?
+                out.push_bytes(bytes.view_of())
+            },
             _ => fail Error.TypeMismatch("expected Decimal or decimal string for Decimal column"),
         }
-        let bytes: Vec<u8> = decimal_parse(text, width, scale)?
-        out.push_bytes(bytes.view_of())
     }
 }
 
@@ -628,8 +646,11 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
         }
         .String => {
             for i in 0u64..vals.len() {
-                let bytes: Vec<u8> = want_bytes(vals[i].clone(), "String")?
-                put_bytes_str(mut out, bytes.view_of())
+                match vals[i] {
+                    .Str(s) => put_str(mut out, s),
+                    .Bytes(b) => put_bytes_str(mut out, b.view_of()),
+                    _ => fail Error.TypeMismatch("expected String/Bytes for String"),
+                }
             }
         }
         .FixedString { width } => {

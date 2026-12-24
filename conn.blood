@@ -73,6 +73,17 @@ pub fn QueryResult.column_index(r: QueryResult, name: str) -> Option<u64> {
     .None
 }
 
+/// Summary returned by streaming queries (`query_each_block*`).
+pub struct QuerySummary {
+    pub columns: Vec<ColumnInfo>,
+    pub blocks: u64,
+    pub rows: u64,
+    pub progress: Progress,
+    pub profile: ProfileInfo,
+    /// True when the callback returned `false` and the query was cancelled early.
+    pub stopped_early: bool,
+}
+
 /// Linear ClickHouse native-protocol connection.
 pub linear struct Conn {
     priv transport: Transport,
@@ -842,6 +853,96 @@ pub fn Conn.query_params_with_settings(mut c: Conn, sql: str, settings: [Setting
     run_query(mut c, sql, settings, params)?
 }
 
+priv fn stream_query_internal(
+    mut c: Conn,
+    sql: str,
+    settings: [Setting],
+    params: [QueryParam],
+    on_block: |Block| -> bool,
+) -> QuerySummary needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    send_query_packet(mut c, sql, settings, params)?
+    let columns: Vec<ColumnInfo> = []
+    let blocks: u64 = 0u64
+    let rows: u64 = 0u64
+    let progress: Progress = Progress {}
+    let profile: ProfileInfo = ProfileInfo {}
+    let first_err: Option<ServerError> = .None
+    let stopped_early: bool = false
+    while true {
+        let pkt: Packet = try { read_packet(mut c)? } catch {
+            err => {
+                if first_err is .Some(se) { c.closed = true; fail Error.Server(se) }
+                fail err
+            }
+        }
+        match pkt {
+            .Data(block) => {
+                if block.columns.len() > 0u64 {
+                    if columns.len() == 0u64 {
+                        for i in 0u64..block.columns.len() {
+                            columns.push(ColumnInfo { name: block.columns[i].name.clone(), type_name: block.columns[i].type_name.clone() })
+                        }
+                    }
+                    if block.rows_len() > 0u64 && !stopped_early {
+                        blocks += 1u64
+                        rows += block.rows_len()
+                        if !on_block(block) {
+                            stopped_early = true
+                            put_varint(mut c.tx, CLIENT_CANCEL)
+                            conn_flush(mut c)?
+                        }
+                    }
+                }
+            }
+            .Progress(d) => progress_add(mut progress, d),
+            .ProfileInfo(info) => profile = info,
+            .Exception(err) => {
+                if first_err is .None { first_err = .Some(err) }
+            }
+            .EndOfStream => break,
+            .Pong => (),
+            .Log(_) | .ProfileEvents(_) | .Totals(_) | .Extremes(_) | .Ignored => (),
+        }
+    }
+    if first_err is .Some(se) { fail Error.Server(se) }
+    QuerySummary { columns, blocks, rows, progress, profile, stopped_early }
+}
+
+/// Runs `sql` and invokes `on_block` for each decoded data block as it arrives instead of
+/// buffering the whole result. Return `true` to continue or `false` to cancel and drain the
+/// query (the connection stays usable). Memory is bounded by one server block at a time.
+pub fn Conn.query_each_block(mut c: Conn, sql: str, on_block: |Block| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_internal(mut c, sql, [], [], on_block)?
+}
+
+/// Streaming query with extra query settings.
+pub fn Conn.query_each_block_with_settings(mut c: Conn, sql: str, settings: [Setting], on_block: |Block| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_internal(mut c, sql, settings, [], on_block)?
+}
+
+/// Streaming query with server-side parameters for `{name:Type}` placeholders.
+pub fn Conn.query_each_block_params(mut c: Conn, sql: str, params: [QueryParam], on_block: |Block| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_internal(mut c, sql, [], params, on_block)?
+}
+
+/// Streaming query with extra settings and server-side parameters.
+pub fn Conn.query_each_block_params_with_settings(
+    mut c: Conn,
+    sql: str,
+    settings: [Setting],
+    params: [QueryParam],
+    on_block: |Block| -> bool,
+) -> QuerySummary needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    stream_query_internal(mut c, sql, settings, params, on_block)?
+}
+
 /// Runs a statement and discards any returned rows (DDL, `INSERT ... SELECT`, etc.).
 pub fn Conn.execute(mut c: Conn, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     run_query(mut c, sql, [], [])?
@@ -916,6 +1017,26 @@ priv fn recv_insert_end(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, st
     if first_err is .Some(se) { fail Error.Server(se) }
 }
 
+priv fn build_insert_block(sample: Block, chunk: [Vec<Value>]) -> Block fails { Error } {
+    let ncols: u64 = sample.columns.len()
+    let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
+    for ci in 0u64..ncols {
+        let data: Vec<Value> = Vec.with_capacity<Value>(chunk.len())
+        for ri in 0u64..chunk.len() {
+            if chunk[ri].len() != ncols {
+                fail Error.TypeMismatch("row has ${chunk[ri].len()} values, expected ${ncols}")
+            }
+            data.push(chunk[ri][ci].clone())
+        }
+        cols.push(Column {
+            name: sample.columns[ci].name.clone(),
+            type_name: sample.columns[ci].type_name.clone(),
+            data,
+        })
+    }
+    Block { columns: cols }
+}
+
 priv fn insert_internal(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam], rows: Vec<Vec<Value>>) -> u64 needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
@@ -927,31 +1048,12 @@ priv fn insert_internal(mut c: Conn, sql: str, settings: [Setting], params: [Que
         fail Error.Protocol("INSERT query did not return a sample block")
     }
     let total_rows: u64 = rows.len()
-    let specs: Vec<TypeSpec> = Vec.with_capacity<TypeSpec>(ncols)
-    for ci in 0u64..ncols {
-        specs.push(parse_type_name(sample.columns[ci].type_name)?)
-    }
     let chunk_size: u64 = if c.insert_block_rows == 0u64 { 1u64 } else { c.insert_block_rows }
     let start: u64 = 0u64
     while start < total_rows {
         let end: u64 = std.num.min<u64>(start + chunk_size, total_rows)
-        let chunk_rows: u64 = end - start
-        let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
-        for ci in 0u64..ncols {
-            let data: Vec<Value> = Vec.with_capacity<Value>(chunk_rows)
-            for ri in start..end {
-                if rows[ri].len() != ncols {
-                    fail Error.TypeMismatch("row has ${rows[ri].len()} values, expected ${ncols}")
-                }
-                data.push(rows[ri][ci].clone())
-            }
-            cols.push(Column {
-                name: sample.columns[ci].name.clone(),
-                type_name: sample.columns[ci].type_name.clone(),
-                data,
-            })
-        }
-        let block: Block = Block { columns: cols }
+        let chunk: [Vec<Value>] = rows.view_of()[start..end]
+        let block: Block = build_insert_block(sample, chunk)?
         write_data_block(mut c, block)?
         conn_flush(mut c)?
         recv_profile_events(mut c)?
@@ -963,6 +1065,56 @@ priv fn insert_internal(mut c: Conn, sql: str, settings: [Setting], params: [Que
     recv_profile_events(mut c)?
     recv_insert_end(mut c)?
     total_rows
+}
+
+priv fn insert_from_internal(
+    mut c: Conn,
+    sql: str,
+    settings: [Setting],
+    params: [QueryParam],
+    next_row: || -> Option<Vec<Value>>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    send_query_packet(mut c, sql, settings, params)?
+    let sample: Block = recv_insert_sample(mut c)?
+    let ncols: u64 = sample.columns.len()
+    if ncols == 0u64 {
+        fail Error.Protocol("INSERT query did not return a sample block")
+    }
+    let chunk_size: u64 = if c.insert_block_rows == 0u64 { 1u64 } else { c.insert_block_rows }
+    let done: bool = false
+    let count: u64 = 0u64
+    while !done {
+        let chunk: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(chunk_size)
+        while chunk.len() < chunk_size {
+            match next_row() {
+                .Some(row) => {
+                    if row.len() != ncols {
+                        c.closed = true
+                        fail Error.TypeMismatch("row has ${row.len()} values, expected ${ncols}")
+                    }
+                    chunk.push(move row)
+                    count += 1u64
+                }
+                .None => {
+                    done = true
+                    break
+                }
+            }
+        }
+        if chunk.len() > 0u64 {
+            let block: Block = build_insert_block(sample, chunk.view_of())?
+            write_data_block(mut c, block)?
+            conn_flush(mut c)?
+            recv_profile_events(mut c)?
+        }
+    }
+    // Empty block terminates the data stream.
+    write_data_block(mut c, Block { columns: [] })?
+    conn_flush(mut c)?
+    recv_profile_events(mut c)?
+    recv_insert_end(mut c)?
+    count
 }
 
 /// Inserts `rows` (row-major values matching the server's sample block) using the native
@@ -978,4 +1130,20 @@ pub fn Conn.insert_rows_params(mut c: Conn, sql: str, params: [QueryParam], rows
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
     insert_internal(mut c, sql, [], params, rows)?
+}
+
+/// Streams rows into `sql` (an `INSERT ... VALUES` statement) by repeatedly calling `next_row`
+/// until it returns `.None`. Rows are batched into `insert_block_rows` sized blocks, so caller
+/// memory stays constant. Returns the number of inserted rows.
+pub fn Conn.insert_from(mut c: Conn, sql: str, next_row: || -> Option<Vec<Value>>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    insert_from_internal(mut c, sql, [], [], next_row)?
+}
+
+/// Like [[Conn.insert_from]], with server-side parameters in `sql`.
+pub fn Conn.insert_from_params(mut c: Conn, sql: str, params: [QueryParam], next_row: || -> Option<Vec<Value>>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    insert_from_internal(mut c, sql, [], params, next_row)?
 }

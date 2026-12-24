@@ -23,6 +23,12 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 - Columnar block decoding into [[Value]] values with column metadata, accumulated `Progress`,
   and `ProfileInfo`. `INSERT` sends chunked blocks sized by `Config.insert_block_rows`, with
   prepared `Data` packets and sample-block type validation.
+- Streaming queries (`query_each_block*`) deliver one decoded `Block` at a time with bounded
+  memory and early-stop cancellation; streaming inserts (`insert_from*`) pull rows from a
+  callback and send blocks incrementally.
+- A bounded, thread-safe connection pool (`Pool`, `PoolConfig`, `Lease`) over `pkg/pool` with
+  LIFO reuse, warmup, acquire timeouts, checkout ping probing, idle/lifetime expiry, and TLS
+  trust-store support.
 - Server exceptions decoded into [[ServerError]] with ClickHouse error code, name, message,
   stack trace, and nested exceptions.
 - Native protocol compression with LZ4 (`0x82`) and ZSTD (`0x90`): CityHash 1.0.2 128-bit
@@ -35,7 +41,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.2.0
+blood pkg add github:filipnyquist/bloodhouse@v0.3.0
 ```
 
 Paste the printed lines into `package.blood`, or write them by hand:
@@ -46,7 +52,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.3.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -145,6 +151,32 @@ Helpers: `QueryResult.rows_len()`, `QueryResult.rows()` (row-major `Vec<Vec<Valu
 `Conn.query_with_settings(sql, settings)` adds per-query settings (they override `Config.settings`
 entries with the same name).
 
+### Streaming query
+
+`Conn.query_each_block(sql, on_block)` decodes and hands each data block to `on_block` as it
+arrives instead of buffering the whole result. The callback receives a borrowed [[Block]] and
+returns `true` to continue or `false` to cancel:
+
+```blood
+let seen: u64 = 0u64
+let summary: clickhouse.QuerySummary = conn.query_each_block(
+    "SELECT id, name FROM events LIMIT 100000",
+    |b: clickhouse.Block| -> bool {
+        for row in b.rows() {
+            seen += 1u64
+        }
+        seen < 50_000u64
+    },
+)?
+// summary: columns, blocks, rows (delivered), progress, profile, stopped_early
+```
+
+Returning `false` sends a protocol `Cancel`, drains the remaining packets to
+`EndOfStream`, and leaves the connection usable for the next query; `stopped_early` is `true`
+and `blocks`/`rows` count only blocks delivered to the callback. Variants:
+`query_each_block_with_settings`, `query_each_block_params`, and
+`query_each_block_params_with_settings`. Block memory is bounded by one server block.
+
 ### Server-side parameters
 
 Write `{name:Type}` in the SQL and bind [[QueryParam]] values; they are sent in the parameters
@@ -195,6 +227,31 @@ let n: u64 = conn.insert_rows(
 query text (for example a target table name or expression). With protocol revision `>= 54456`,
 the client drains the server's `ProfileEvents` packet after each block.
 
+### Streaming insert
+
+`Conn.insert_from(sql, next_row)` pulls rows lazily from a zero-argument closure returning
+`Option<Vec<Value>>` until it returns `None`, batching `Config.insert_block_rows` rows per
+`Data` block so memory stays constant:
+
+```blood
+let next_id: u64 = 0u64
+let total: u64 = 1_000_000u64
+let inserted: u64 = conn.insert_from(
+    "INSERT INTO events (id, name) VALUES",
+    || -> Option<Vec<Value>> {
+        if next_id >= total { return Option.None }
+        let row: Vec<clickhouse.Value> = Vec.with_capacity<clickhouse.Value>(2u64)
+        row.push(clickhouse.Value.UInt(next_id))
+        row.push(clickhouse.Value.Str("event"))
+        next_id += 1u64
+        Option.Some(move row)
+    },
+)?
+```
+
+`insert_from_params` supports `{name:Type}` parameters in the `INSERT` query text. A row-length
+or encoding error mid-insert leaves the connection unusable; discard/close it.
+
 ## Values and supported types
 
 | ClickHouse type(s) | Decoded `Value` | Encoding accepts |
@@ -237,7 +294,7 @@ Not yet supported: `JSON`/`Object('json')`, `Dynamic`, `Variant`, `AggregateFunc
 
 ## Errors
 
-`Error` variants: `Config`, `Io`, `Tls`, `Protocol`, `Server(ServerError)`, `Closed`,
+`Error` variants: `Config`, `Io`, `Tls`, `Protocol`, `Server(ServerError)`, `Closed`, `Busy`,
 `Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`, `Compression`.
 
 `ServerError` carries `code: i32`, `name`, `message`, `stack_trace`, and `nested`.
@@ -245,11 +302,44 @@ Not yet supported: `JSON`/`Object('json')`, `Dynamic`, `Variant`, `AggregateFunc
 `Exception` packet is drained to `EndOfStream` before returning `Error.Server`, keeping the
 connection usable when the server does not close it.
 
-## Concurrency
+## Connection pool
 
-`Conn` is linear and owns one socket; use one connection per task or guard it with a mutex/pool.
-`Conn.close()` consumes the connection and closes the transport. No connection pool is bundled
-yet.
+`Conn` is linear and owns one socket. `Pool` wraps a bounded `pkg/pool` pool of connections and
+is shareable across tasks:
+
+```blood
+let pc: clickhouse.PoolConfig = clickhouse.PoolConfig.from_url(
+    "clickhouse://blood:blood@127.0.0.1:9000/default?compression=lz4",
+)?
+pc.max_size = 16u64
+pc.min_idle = 4u64
+pc.acquire_timeout_ms = 2_000u64
+pc.test_on_checkout = true
+
+let pool: clickhouse.Pool = clickhouse.Pool.open(pc)?
+defer pool.close()
+
+let warmed: u64 = pool.warmup()?           // pre-open min_idle connections
+let lease: clickhouse.Lease = pool.acquire()?
+defer pool.release(move lease)             // or pool.discard(move lease)
+let rows = lease.conn.query("SELECT 1")?
+```
+
+- `PoolConfig { config, max_size, min_idle, idle_ttl_ns, max_lifetime_ns, acquire_timeout_ms,
+  test_on_checkout }`; `PoolConfig.from_url`, `Pool.open`, `Pool.open_url`,
+  `Pool.open_with_roots`, `Pool.open_url_with_roots` (explicit TLS `tls.TrustStore`).
+- `Pool.acquire` waits up to `acquire_timeout_ms` for a permit and returns a linear `Lease {
+  conn }`. `acquire_timeout_ms == 0` fails immediately with `Error.Busy`; a timed-out wait
+  fails with `Error.Timeout`.
+- `Pool.release` returns a healthy connection to the idle stack (LIFO) or closes it if it is
+  closed or past `max_lifetime_ns`; `Pool.discard` always closes it. `test_on_checkout` pings
+  reused connections and replaces failures automatically.
+- `Pool.warmup` pre-opens up to `min_idle`; `Pool.stats` returns `pool.Stats`
+  (`idle`, `in_use`, `max_size`, `hits`, `misses`, `evicted_idle`, `evicted_lifetime`,
+  `invalidated`, `rejected_full`).
+- `Pool.close` consumes the handle and closes idle/retired connections; outstanding leases must
+  be released/discarded first (closing traps if another pool handle still shares the state).
+  `Conn.close` consumes a standalone connection.
 
 ## Tests
 
@@ -275,10 +365,12 @@ CLICKHOUSE_TEST_CA=/path/to/ca.crt \
 blood test
 ```
 
-The live tests create `blood_ch_types` and `blood_ch_bigtypes`, exercise every supported type
-(including Decimals, 128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`,
-check query parameters, test LZ4/ZSTD compression round-trips (including multi-frame blocks),
-and run TLS handshake/query/ping.
+The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_comp_test`,
+`blood_stream_test` and `blood_stream_ins`; exercise every supported type (including Decimals,
+128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`; check query
+parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks); test
+streaming queries with early cancel and callback-driven inserts; and test pooling (warmup,
+reuse, capacity timeout, discard, TLS pools).
 
 ## Performance
 

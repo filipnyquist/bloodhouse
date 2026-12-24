@@ -30,6 +30,7 @@ pub enum Error {
     Protocol(str),
     Server(ServerError),
     Closed,
+    Busy,
     Timeout,
     UnsupportedType(str),
     TypeMismatch(str),

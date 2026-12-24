@@ -1,0 +1,404 @@
+/// Bounded, thread-safe ClickHouse connection pool built on `pkg/pool`.
+namespace clickhouse
+
+/// Default maximum live connections in a [[Pool]].
+pub const POOL_DEFAULT_MAX_SIZE: u64 = 10u64
+/// Default wait for a permit when a [[Pool]] is at capacity (milliseconds).
+pub const POOL_DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Configuration governing a [[Pool]].
+/// `std.Show` delegates `config` to [[Config]]'s `Show` impl, keeping `password` redacted.
+pub struct PoolConfig {
+    pub config: Config,
+    /// Maximum live connections (`idle + in_use`). Must be at least `1`.
+    pub max_size: u64 = POOL_DEFAULT_MAX_SIZE,
+    /// Minimum idle connections kept against `idle_ttl_ns` eviction (must be `<= max_size`).
+    pub min_idle: u64 = 0u64,
+    /// Maximum idle duration in nanoseconds before an idle connection expires (`0` disables).
+    pub idle_ttl_ns: u64 = 0u64,
+    /// Maximum total connection age in nanoseconds before expiry (`0` disables).
+    pub max_lifetime_ns: u64 = 0u64,
+    /// Acquire wait when the pool is at capacity (`0` fails immediately with `Error.Busy`).
+    pub acquire_timeout_ms: u64 = POOL_DEFAULT_ACQUIRE_TIMEOUT_MS,
+    /// When `true`, each reused idle connection is verified with a `Ping` before checkout.
+    pub test_on_checkout: bool = false,
+}
+
+/// Builds a default-sized [[PoolConfig]] from an already parsed [[Config]].
+pub fn PoolConfig.from_config(config: Config) -> PoolConfig {
+    PoolConfig { config: config.clone() }
+}
+
+/// Parses `url` via [[Config.from_url]] and wraps it in a default-sized [[PoolConfig]].
+pub fn PoolConfig.from_url(url: str) -> PoolConfig fails { Error } {
+    PoolConfig { config: Config.from_url(url)? }
+}
+
+impl std.Show for PoolConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("PoolConfig { config: ")
+        std.Show.show(x.config, mut s)
+        s.push(", max_size: ")
+        s.push_u64(x.max_size)
+        s.push(", min_idle: ")
+        s.push_u64(x.min_idle)
+        s.push(", idle_ttl_ns: ")
+        s.push_u64(x.idle_ttl_ns)
+        s.push(", max_lifetime_ns: ")
+        s.push_u64(x.max_lifetime_ns)
+        s.push(", acquire_timeout_ms: ")
+        s.push_u64(x.acquire_timeout_ms)
+        s.push(", test_on_checkout: ")
+        std.Show.show(x.test_on_checkout, mut s)
+        s.push(" }")
+    }
+}
+
+priv struct PoolState {
+    priv pool: pool.Pool<Conn>,
+}
+
+/// One checked-out connection paired with its linear `pkg/pool` ticket.
+/// Consume with [[Pool.release]] or [[Pool.discard]].
+pub linear struct Lease {
+    pub conn: Conn,
+    priv ticket: pool.LeaseTicket,
+}
+
+/// Bounded, thread-safe connection pool backed by `pkg/pool.Pool`.
+/// Backed by `std.sync.Shared` so a `Pool` can be shared across forked tasks.
+pub struct Pool {
+    priv config: Config,
+    priv roots: Option<tls.TrustStore>,
+    priv max_size: u64,
+    priv min_idle: u64,
+    priv acquire_timeout_ms: u64,
+    priv test_on_checkout: bool,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolState>>,
+}
+
+priv fn map_pool_error(e: pool.Error) -> Error {
+    match e {
+        .Full => Error.Busy,
+        .Closed => Error.Closed,
+        .InvalidConfig => Error.Config("invalid pool configuration"),
+        .KeyLimitReached => Error.Config("pool key limit reached"),
+    }
+}
+
+priv fn open_pool_inner(pcfg: PoolConfig, move roots: Option<tls.TrustStore>) -> Pool fails { Error } {
+    validate_config(pcfg.config)?
+    if pcfg.max_size == 0u64 {
+        fail Error.Config("pool max_size must be at least 1")
+    }
+    if pcfg.min_idle > pcfg.max_size {
+        fail Error.Config("pool min_idle must be <= max_size")
+    }
+    let raw: pool.Pool<Conn> = try {
+        pool.Pool.new<Conn>(pool.Config {
+            max_size: pcfg.max_size,
+            min_idle: pcfg.min_idle,
+            idle_ttl_ns: pcfg.idle_ttl_ns,
+            max_lifetime_ns: pcfg.max_lifetime_ns,
+        })?
+    } catch {
+        e => fail map_pool_error(e),
+    }
+    let state: PoolState = PoolState { pool: move raw }
+    Pool {
+        config: pcfg.config.clone(),
+        roots: move roots,
+        max_size: pcfg.max_size,
+        min_idle: pcfg.min_idle,
+        acquire_timeout_ms: pcfg.acquire_timeout_ms,
+        test_on_checkout: pcfg.test_on_checkout,
+        permits: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(pcfg.max_size)),
+        inner: std.sync.Shared.new_mutex<PoolState>(move state),
+    }
+}
+
+/// Creates a new lazy [[Pool]] using system TLS trust roots when TLS is negotiated.
+pub fn Pool.open(pcfg: PoolConfig) -> Pool fails { Error } {
+    open_pool_inner(pcfg, Option.None)?
+}
+
+/// Parses `url` and opens a default-sized lazy [[Pool]].
+pub fn Pool.open_url(url: str) -> Pool fails { Error } {
+    Pool.open(PoolConfig.from_url(url)?)?
+}
+
+/// Creates a new lazy [[Pool]] whose connections verify TLS against an explicit `tls.TrustStore`.
+pub fn Pool.open_with_roots(pcfg: PoolConfig, move roots: tls.TrustStore) -> Pool fails { Error } {
+    open_pool_inner(pcfg, Option.Some(move roots))?
+}
+
+/// Parses `url` and opens a lazy [[Pool]] with an explicit TLS trust store.
+pub fn Pool.open_url_with_roots(url: str, move roots: tls.TrustStore) -> Pool fails { Error } {
+    Pool.open_with_roots(PoolConfig.from_url(url)?, move roots)?
+}
+
+/// Point-in-time occupancy and lifetime counters for `p`.
+pub fn Pool.stats(p: Pool) -> pool.Stats {
+    std.sync.Shared.with_mutex<PoolState, pool.Stats>(p.inner, |mut st: PoolState| -> pool.Stats {
+        st.pool.stats()
+    })
+}
+
+/// True once [[Pool.close]] has been called on `p`.
+pub fn Pool.is_closed(p: Pool) -> bool {
+    std.sync.Shared.with_mutex<PoolState, bool>(p.inner, |mut st: PoolState| -> bool {
+        st.pool.is_closed()
+    })
+}
+
+priv fn sem_release(permits: std.sync.Shared<std.sync.Semaphore>, n: u64) {
+    if n == 0u64 { return }
+    std.sync.Shared.with<std.sync.Semaphore, ()>(permits, |s: std.sync.Semaphore| {
+        s.release(n)
+    })
+}
+
+priv fn sem_try_acquire_one(permits: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.try_acquire_one()
+    })
+}
+
+priv fn sem_acquire_timeout_ns(permits: std.sync.Shared<std.sync.Semaphore>, wait_ns: u64) -> bool {
+    let dur: std.time.Duration = std.time.nanos(wait_ns)
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1u64, dur)
+    })
+}
+
+@derive(Copy, Eq)
+priv enum AcquireWait {
+    Immediate,
+    Until(u64),
+}
+
+priv fn compute_acquire_wait(timeout_ms: u64) -> AcquireWait needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        .Immediate
+    } else {
+        .Until(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, NS_PER_MS)))
+    }
+}
+
+priv linear enum AcquireStep {
+    Acquired { lease: Lease, is_new: bool },
+    Full,
+}
+
+priv fn take_permit(permits: std.sync.Shared<std.sync.Semaphore>, wait: AcquireWait) -> bool needs { std.sys.Clock } fails { Error } {
+    match wait {
+        .Immediate => sem_try_acquire_one(permits),
+        .Until(deadline_ns) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline_ns { fail Error.Timeout }
+            let rem_ns: u64 = deadline_ns - now
+            if !sem_acquire_timeout_ns(permits, rem_ns) { fail Error.Timeout }
+            true
+        }
+    }
+}
+
+priv fn close_conns(move conns: Vec<Conn>) needs { std.sys.Net, std.sys.Poll } {
+    for conn in move conns { conn.close() }
+}
+
+priv fn discard_ticket_only(p: Pool, move ticket: pool.LeaseTicket) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.pool.discard(move ticket)
+    })
+    sem_release(p.permits, 1u64)
+}
+
+priv fn probe_conn(mut conn: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if Conn.is_closed(conn) { return false }
+    let res: Result<(), Error> = try { .Ok(conn.ping()?) } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => !Conn.is_closed(conn),
+        .Err(_) => false,
+    }
+}
+
+priv fn dial_fresh_conn(p: Pool) -> Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let cfg: Config = p.config.clone()
+    match p.roots {
+        .Some(roots) => {
+            let roots_copy: tls.TrustStore = roots.clone()
+            connect_with_roots(cfg, move roots_copy)?
+        }
+        .None => connect(cfg)?,
+    }
+}
+
+priv fn acquire_inner(p: Pool, wait: AcquireWait) -> AcquireStep needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let max_attempts: u64 = if p.max_size < std.u64.MAX { p.max_size + 1u64 } else { std.u64.MAX }
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        attempt += 1u64
+        if !take_permit(p.permits, wait)? {
+            return .Full
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        // Pool access and retired-drain happen under one lock.
+        let got: (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) =
+            std.sync.Shared.with_mutex<PoolState, (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>)>(
+                p.inner,
+                |mut st: PoolState| -> (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) {
+                    let out: Result<pool.AcquireOutcome<Conn>, pool.Error> = try {
+                        .Ok(st.pool.acquire(now_ns)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    let retired: Vec<Conn> = st.pool.drain_retired()
+                    (move out, move retired)
+                },
+            )
+        let (res, retired): (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) = got
+        close_conns(move retired)
+        match move res {
+            .Err(pe) => {
+                sem_release(p.permits, 1u64)
+                if pe is pool.Error.Full { return .Full }
+                fail map_pool_error(pe)
+            }
+            .Ok(.Reused { value: conn, ticket }) => {
+                let ok: bool = !Conn.is_closed(conn) && (!p.test_on_checkout || probe_conn(mut conn))
+                if !ok {
+                    conn.close()
+                    discard_ticket_only(p, move ticket)
+                    continue
+                }
+                return .Acquired { lease: Lease { conn, ticket }, is_new: false }
+            }
+            .Ok(.Create { ticket }) => {
+                let dialed: Result<Conn, Error> = try { .Ok(dial_fresh_conn(p)?) } catch { e => .Err(e) }
+                match move dialed {
+                    .Err(e) => {
+                        discard_ticket_only(p, move ticket)
+                        fail e
+                    }
+                    .Ok(conn) => {
+                        return .Acquired { lease: Lease { conn, ticket }, is_new: true }
+                    }
+                }
+            }
+        }
+    }
+    fail Error.Busy
+}
+
+/// Checks out a healthy connection lease, waiting up to `acquire_timeout_ms` when the pool is
+/// at capacity. Unhealthy reused connections are discarded and replaced automatically.
+pub fn Pool.acquire(p: Pool) -> Lease needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let wait: AcquireWait = compute_acquire_wait(p.acquire_timeout_ms)
+    let step: AcquireStep = acquire_inner(p, wait)?
+    match move step {
+        .Acquired { lease, .. } => move lease,
+        .Full => fail Error.Busy,
+    }
+}
+
+priv fn release_lease_inner(p: Pool, move lease: Lease, force_discard: bool) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} {
+    let Lease { conn, ticket } = move lease
+    let healthy: bool = !force_discard && !Conn.is_closed(conn)
+    let now_ns: u64 = if healthy { std.sys.Clock.now() } else { 0u64 }
+    let (leftover, retired): (Option<Conn>, Vec<Conn>) =
+        std.sync.Shared.with_mutex<PoolState, (Option<Conn>, Vec<Conn>)>(
+            p.inner,
+            |mut st: PoolState| -> (Option<Conn>, Vec<Conn>) {
+                let left: Option<Conn> = st.pool.release_if_healthy(move ticket, move conn, healthy, now_ns)
+                let ret: Vec<Conn> = st.pool.drain_retired()
+                (left, ret)
+            },
+        )
+    match move leftover {
+        .Some(conn) => conn.close(),
+        .None => (),
+    }
+    close_conns(move retired)
+    sem_release(p.permits, 1u64)
+}
+
+/// Returns `lease` to `p`. A closed connection or one exceeding `max_lifetime_ns` is closed
+/// instead of returned to the idle stack.
+pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, false)
+}
+
+/// Closes `lease`'s connection and releases its pool slot without returning it to the idle stack.
+pub fn Pool.discard(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, true)
+}
+
+/// Pre-opens connections up to `min_idle` (capped by `max_size`), returning how many new
+/// connections were opened. Stops cleanly at `max_size`; dial errors are returned after releasing
+/// all held slots.
+pub fn Pool.warmup(p: Pool) -> u64 needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let deficit: u64 = std.sync.Shared.with_mutex<PoolState, u64>(p.inner, |mut st: PoolState| -> u64 {
+        st.pool.idle_deficit()
+    })
+    if deficit == 0u64 || p.min_idle == 0u64 { return 0u64 }
+    let held: Vec<Lease> = Vec.with_capacity<Lease>(p.min_idle)
+    let created: u64 = 0u64
+    let first_err: Option<Error> = .None
+    while held.len() < p.min_idle {
+        match move (try acquire_inner(p, .Immediate)) {
+            .Ok(.Acquired { lease, is_new }) => {
+                if is_new { created += 1u64 }
+                held.push(move lease)
+            }
+            .Ok(.Full) => break,
+            .Err(e) => {
+                first_err = .Some(e)
+                break
+            }
+        }
+    }
+    for lease in move held { p.release(move lease) }
+    if first_err is .Some(e) { fail e }
+    created
+}
+
+priv fn trap_unreachable_shared(bad: bool) requires !bad {}
+
+priv fn unwrap_sole_state(move sh: std.sync.Shared<std.sync.Mutex<PoolState>>) -> PoolState {
+    loop (cur: std.sync.Shared<std.sync.Mutex<PoolState>> = move sh) {
+        match move std.sync.Shared.try_unwrap_mutex<PoolState>(move cur) {
+            .Ok(st) => break move st,
+            .Err(still) => {
+                trap_unreachable_shared(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+/// Closes `p` and all idle and retired connections. Traps if another `Pool` handle still shares
+/// `p`'s state (return outstanding leases and drop shared handles first).
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { permits, inner, .. } = move p
+    std.sync.Shared.release<std.sync.Semaphore>(move permits)
+    let state: PoolState = unwrap_sole_state(move inner)
+    let PoolState { pool: raw } = move state
+    let drained: Vec<Conn> = raw.close()
+    let rest: Vec<Conn> = raw.into_idle()
+    close_conns(move drained)
+    close_conns(move rest)
+}

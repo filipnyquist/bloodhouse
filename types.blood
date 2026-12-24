@@ -114,6 +114,16 @@ pub fn Block.row(b: Block, row: u64) -> Option<Vec<Value>> {
     .Some(move out)
 }
 
+/// Materializes every row of `b` (row-major). For large blocks prefer iterating `row(i)` or
+/// streaming with `Conn.query_each_block`.
+pub fn Block.rows(b: Block) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(b.rows_len())
+    for ri in 0u64..b.rows_len() {
+        if b.row(ri) is .Some(row) { out.push(row) }
+    }
+    out
+}
+
 /// Returns column index named `name`, if present.
 pub fn Block.column_index(b: Block, name: str) -> Option<u64> {
     for i in 0u64..b.columns.len() {

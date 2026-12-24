@@ -525,3 +525,177 @@ test "live Decimal, 128/256-bit integer, Nothing and Interval round-trip" {
         bigtypes_case(url)?
     }
 }
+
+test "live streaming query yields blocks, stops early and keeps the connection" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_stream_test")?
+        let _ = conn.execute("CREATE TABLE blood_stream_test (id UInt64, v UInt64) ENGINE = Memory")?
+        let n: u64 = 5000u64
+        let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(n)
+        for i in 0u64..n {
+            rows.push([Value.UInt(i), Value.UInt(i * 2u64)])
+        }
+        let _ = conn.insert_rows("INSERT INTO blood_stream_test (id, v) VALUES", rows)?
+        let seen: u64 = 0u64
+        let sum: u64 = 0u64
+        let summary: QuerySummary = conn.query_each_block("SELECT id, v FROM blood_stream_test ORDER BY id", |b: Block| -> bool {
+            let brows: Vec<Vec<Value>> = b.rows()
+            for r in brows {
+                seen += 1u64
+                match r[1u64].clone() {
+                    .UInt(x) => sum += x,
+                    _ => (),
+                }
+            }
+            true
+        })?
+        assert summary.rows == n
+        assert summary.blocks > 0u64
+        assert !summary.stopped_early
+        assert summary.columns.len() == 2u64
+        assert seen == n
+        assert sum == n * (n - 1u64)
+
+        let calls: u64 = 0u64
+        let early: QuerySummary = conn.query_each_block_with_settings(
+            "SELECT number FROM numbers(100000)",
+            [Setting { name: "max_block_size", value: "1000" }],
+            |_b: Block| -> bool {
+                calls += 1u64
+                false
+            },
+        )?
+        assert early.stopped_early
+        assert early.blocks == 1u64
+        assert early.rows > 0u64
+        assert calls == 1u64
+
+        // Connection remains usable after a cancelled stream.
+        let after: QueryResult = conn.query("SELECT toUInt64(4242) AS n")?
+        let ar: Vec<Vec<Value>> = after.rows()
+        assert ar[0u64][0u64] == Value.UInt(4242u64)
+
+        let param_res: QueryResult = conn.query_params("SELECT {x:UInt64} AS n", [QueryParam { name: "x", value: Value.UInt(9u64) }])?
+        assert param_res.rows()[0u64][0u64] == Value.UInt(9u64)
+
+        let streamed_param: u64 = 0u64
+        let sp: QuerySummary = conn.query_each_block_params(
+            "SELECT {x:UInt64} + number AS n FROM numbers(3)",
+            [QueryParam { name: "x", value: Value.UInt(5u64) }],
+            |b: Block| -> bool {
+                for r in b.rows() {
+                    match r[0u64].clone() { .UInt(v) => streamed_param += v, _ => () }
+                }
+                true
+            },
+        )?
+        assert sp.rows == 3u64 && streamed_param == (5u64 + 6u64 + 7u64)
+    }
+}
+
+test "live streaming insert pulls rows from a callback" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_stream_ins")?
+        let _ = conn.execute("CREATE TABLE blood_stream_ins (id UInt64, label String) ENGINE = Memory")?
+        let n: u64 = 5000u64
+        let next_id: u64 = 0u64
+        let inserted: u64 = conn.insert_from("INSERT INTO blood_stream_ins (id, label) VALUES", || -> Option<Vec<Value>> {
+            if next_id >= n { return Option.None }
+            let row: Vec<Value> = Vec.with_capacity<Value>(2u64)
+            row.push(Value.UInt(next_id))
+            row.push(Value.Str("streamed"))
+            next_id += 1u64
+            Option.Some(move row)
+        })?
+        assert inserted == n
+        let res: QueryResult = conn.query("SELECT count(), sum(id) FROM blood_stream_ins")?
+        let r: Vec<Vec<Value>> = res.rows()
+        assert r[0u64][0u64] == Value.UInt(n)
+        assert r[0u64][1u64] == Value.UInt(n * (n - 1u64) / 2u64)
+    }
+}
+
+test "live connection pool warmup, reuse, limit, timeout, discard and close" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let pc: PoolConfig = PoolConfig.from_url(url)?
+        pc.max_size = 3u64
+        pc.min_idle = 2u64
+        pc.acquire_timeout_ms = 80u64
+        pc.test_on_checkout = true
+        let pool: Pool = Pool.open(pc)?
+        defer pool.close()
+        let warmed: u64 = pool.warmup()?
+        assert warmed == 2u64
+        let stats0: pool.Stats = pool.stats()
+        assert stats0.idle == 2u64 && stats0.in_use == 0u64 && stats0.max_size == 3u64
+
+        {
+            let l1: Lease = pool.acquire()?
+            defer pool.release(move l1)
+            let r1: QueryResult = l1.conn.query("SELECT 1 AS a")?
+            assert r1.rows()[0u64][0u64] == Value.UInt(1u64)
+        }
+        let stats1: pool.Stats = pool.stats()
+        assert stats1.hits >= 1u64 && stats1.in_use == 0u64
+
+        {
+            let a: Lease = pool.acquire()?
+            defer pool.release(move a)
+            let b: Lease = pool.acquire()?
+            defer pool.release(move b)
+            let c: Lease = pool.acquire()?
+            defer pool.release(move c)
+            let timed_out: bool = try {
+                let d: Lease = pool.acquire()?
+                pool.release(move d)
+                false
+            } catch {
+                Error.Timeout => true,
+                e => fail e,
+            }
+            assert timed_out
+            let stats2: pool.Stats = pool.stats()
+            assert stats2.in_use == 3u64
+        }
+        {
+            let d2: Lease = pool.acquire()?
+            pool.discard(move d2)
+        }
+        let stats3: pool.Stats = pool.stats()
+        assert stats3.in_use == 0u64 && stats3.invalidated >= 1u64
+        assert !pool.is_closed()
+    }
+}
+
+test "live TLS pool with explicit roots" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_TLS_URL") ?? ""
+        let ca_path = std.sys.Env.var("CLICKHOUSE_TEST_CA") ?? ""
+        if url.is_empty() || ca_path.is_empty() { return }
+        let pem: Vec<u8> = std.sys.Fs.read(ca_path)?
+        let roots: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of())?
+        let pc: PoolConfig = PoolConfig.from_url(url)?
+        pc.max_size = 1u64
+        pc.min_idle = 1u64
+        pc.acquire_timeout_ms = 50u64
+        let pool: Pool = Pool.open_with_roots(pc, move roots)?
+        defer pool.close()
+        let warmed: u64 = pool.warmup()?
+        assert warmed == 1u64
+        let lease: Lease = pool.acquire()?
+        defer pool.release(move lease)
+        lease.conn.ping()?
+        let res: QueryResult = lease.conn.query("SELECT 'tls-pool' AS s")?
+        assert res.rows()[0u64][0u64] == Value.Str("tls-pool")
+    }
+}

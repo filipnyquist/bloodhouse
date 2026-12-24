@@ -39,6 +39,9 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 - Streaming queries (`query_each_block*`) deliver one decoded `Block` at a time with bounded
   memory and early-stop cancellation; streaming inserts (`insert_from*`) pull rows from a
   callback and send blocks incrementally.
+- Typed value extraction (`FromValue`, `QueryResult.column_typed`, `Block.column_typed`,
+  `Column.into_values`, `Value.into_type`, `Value.into_bytes`) for converting decoded columns
+  into `u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `bool`, `str`, `Option<T>`, `Vec<T>`, and `[Value]`.
 - A bounded, thread-safe connection pool (`Pool`, `PoolConfig`, `Lease`) over `pkg/pool` with
   LIFO reuse, warmup, acquire timeouts, checkout ping probing, idle/lifetime expiry, and TLS
   trust-store support.
@@ -54,7 +57,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.6.0 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.7.0 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -67,7 +70,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.6.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.7.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -277,6 +280,26 @@ Any error after an `INSERT` query has started (row-length/encoding mismatch, ser
 protocol or I/O error) marks the connection closed so it is never reused mid-stream; the pool
 discards closed connections automatically on release.
 
+### Typed column extraction
+
+Instead of matching `Value` variants by hand, convert a column directly into a typed `Vec`:
+
+```blood
+let ids: Vec<u64> = conn.query("SELECT id FROM items ORDER BY id")?.column_typed<u64>("id")?
+let labels: Vec<str> = block.column_typed<str>("name")?
+let maybe: Vec<Option<u64>> = ...
+```
+
+- `QueryResult.column_typed<T>(name)` consumes the result and concatenates column `name` from
+  every block; `Block.column_typed<T>(name)` does one block; `Column.into_values<T>()` consumes
+  one column.
+- `FromValue` is implemented for `u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `bool`, `str`,
+  `Option<T>`, `Vec<T>` (ClickHouse `Array`), and `Value` itself, with range checks (`u8`,
+  `i32`, …) and clear `Error.TypeMismatch` errors.
+- `Value.into_type<T>()` converts one value; `Value.into_bytes()` returns raw bytes for
+  String/Bytes columns. `Vec<u8>` as a `FromValue` target means `Array(UInt8)`; use
+  `Value.into_bytes()` for a ClickHouse `String`.
+
 ## Values and supported types
 
 | ClickHouse type(s) | Decoded `Value` | Encoding accepts |
@@ -403,8 +426,9 @@ The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_comp_test`,
 check query parameters; test LZ4/ZSTD compression round-trips (including multi-frame blocks);
 test streaming queries with early cancel (including compressed skip-drain across all column
 types), row and columnar callback-driven inserts, insert error isolation, server exception
-handling, and pooling (warmup, reuse, capacity timeout, discard, concurrent forked users,
-TLS pools, and pooled convenience methods).
+handling, typed value extraction, ZSTD server-to-client frame decoding, and pooling (warmup,
+reuse, capacity timeout, discard, concurrent forked users, TLS pools, and pooled convenience
+methods).
 
 ## Performance
 

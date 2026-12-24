@@ -913,3 +913,63 @@ test "live columnar streaming insert and pooled convenience methods" {
         assert st.in_use == 0u64
     }
 }
+
+test "typed Value conversions" {
+    assert (Value.UInt(42u64).into_type<u64>())? == 42u64
+    assert (Value.Int(-5i64).into_type<i32>())? == -5i32
+    assert (Value.Float(1.5f64).into_type<f32>())? == 1.5f32
+    assert (Value.Bool(true).into_type<bool>())? == true
+    assert (Value.Str("hi").into_type<str>())? == "hi"
+    assert (Value.UInt(7u64).into_type<u8>())? == 7u8
+    match (Value.Null.into_type<Option<u64>>())? {
+        .None => (),
+        .Some(_) => assert false,
+    }
+    match (Value.UInt(9u64).into_type<Option<u64>>())? {
+        .Some(x) => assert x == 9u64,
+        .None => assert false,
+    }
+    let items: Vec<Value> = Vec.with_capacity<Value>(3u64)
+    items.push(Value.UInt(1u64))
+    items.push(Value.UInt(2u64))
+    items.push(Value.UInt(3u64))
+    let ints: Vec<u64> = Value.Array(move items).into_type<Vec<u64>>()?
+    assert ints.len() == 3u64 && ints[1u64] == 2u64
+    assert Value.Str("abc").into_bytes()? == ch_vec([97u8, 98u8, 99u8])
+    assert Value.Bytes(ch_vec([1u8, 2u8])).into_bytes()? == ch_vec([1u8, 2u8])
+
+    let bad: Result<u64, Error> = Value.Int(-1i64).into_type<u64>()
+    assert bad is .Err(Error.TypeMismatch(_))
+    let too_big: Result<u8, Error> = Value.UInt(300u64).into_type<u8>()
+    assert too_big is .Err(Error.TypeMismatch(_))
+    let bad_bool: Result<bool, Error> = Value.UInt(2u64).into_type<bool>()
+    assert bad_bool is .Err(Error.TypeMismatch(_))
+    let bad_str: Result<str, Error> = Value.UInt(1u64).into_type<str>()
+    assert bad_str is .Err(Error.TypeMismatch(_))
+}
+
+test "live typed column extraction and server ZSTD decoding" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let cfg: Config = Config.from_url(url)?
+        cfg.compression = Compression.Lz4
+        let conn: Conn = connect(cfg)?
+        defer conn.close()
+        let nums: Vec<u64> = conn.query_with_settings(
+            "SELECT number FROM numbers(10000)",
+            [Setting { name: "network_compression_method", value: "zstd" }],
+        )?.column_typed<u64>("number")?
+        assert nums.len() == 10000u64
+        assert nums[0u64] == 0u64 && nums[9999u64] == 9999u64
+
+        let arrs: Vec<Vec<u8>> = conn.query("SELECT [toUInt8(1), toUInt8(2)] AS arr")?.column_typed<Vec<u8>>("arr")?
+        assert arrs.len() == 1u64 && arrs[0u64].len() == 2u64 && arrs[0u64][1u64] == 2u8
+        let ns: Vec<Option<u64>> = conn.query("SELECT CAST(NULL AS Nullable(UInt64)) AS n")?.column_typed<Option<u64>>("n")?
+        assert ns.len() == 1u64 && ns[0u64] is Option.None
+        let ss: Vec<str> = conn.query("SELECT 'hi' AS s")?.column_typed<str>("s")?
+        assert ss.len() == 1u64 && ss[0u64] == "hi"
+        let missing: Result<Vec<u64>, Error> = conn.query("SELECT 1 AS x")?.column_typed<u64>("nope")
+        assert missing is .Err(Error.TypeMismatch(_))
+    }
+}

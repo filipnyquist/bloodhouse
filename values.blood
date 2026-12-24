@@ -1,0 +1,229 @@
+/// Typed conversions from decoded ClickHouse [[Value]]s into Blood values.
+namespace clickhouse
+
+/// Converts a decoded [[Value]] into a requested Rust-like scalar or collection type.
+/// Implemented for integers, floats, `bool`, `str`, `Vec<u8>`, `Option<T>`, `Vec<T>`, and
+/// [[Value]] itself.
+pub trait FromValue {
+    fn from_value(move v: Value) -> Result<Self, Error>;
+}
+
+priv fn fv<T: FromValue>(move v: Value) -> Result<T, Error> {
+    T.from_value(move v)
+}
+
+/// Converts an owned [[Value]] into `T`.
+pub fn Value.into_type<T: FromValue>(move v: Value) -> Result<T, Error> {
+    T.from_value(move v)
+}
+
+impl FromValue for Value {
+    fn from_value(move v: Value) -> Result<Value, Error> {
+        Result.Ok(move v)
+    }
+}
+
+impl FromValue for u64 {
+    fn from_value(move v: Value) -> Result<u64, Error> {
+        match move v {
+            .UInt(x) => Result.Ok(x),
+            .Int(x) => if x >= 0i64 { Result.Ok(x.to_u64()) } else { Result.Err(Error.TypeMismatch("negative value for u64")) },
+            .Bool(b) => Result.Ok(if b { 1u64 } else { 0u64 }),
+            _ => Result.Err(Error.TypeMismatch("expected UInt for u64")),
+        }
+    }
+}
+
+impl FromValue for u32 {
+    fn from_value(move v: Value) -> Result<u32, Error> {
+        let x: u64 = fv<u64>(move v)?
+        if x > 4_294_967_295u64 { return Result.Err(Error.TypeMismatch("value overflows u32")) }
+        Result.Ok(x.to_u32())
+    }
+}
+
+impl FromValue for u16 {
+    fn from_value(move v: Value) -> Result<u16, Error> {
+        let x: u64 = fv<u64>(move v)?
+        if x > 65_535u64 { return Result.Err(Error.TypeMismatch("value overflows u16")) }
+        Result.Ok(x.to_u16())
+    }
+}
+
+impl FromValue for u8 {
+    fn from_value(move v: Value) -> Result<u8, Error> {
+        let x: u64 = fv<u64>(move v)?
+        if x > 255u64 { return Result.Err(Error.TypeMismatch("value overflows u8")) }
+        Result.Ok(x.to_u8())
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(move v: Value) -> Result<i64, Error> {
+        match move v {
+            .Int(x) => Result.Ok(x),
+            .UInt(x) => if x <= 9_223_372_036_854_775_807u64 { Result.Ok(x.to_i64()) } else { Result.Err(Error.TypeMismatch("value overflows i64")) },
+            .Bool(b) => Result.Ok(if b { 1i64 } else { 0i64 }),
+            _ => Result.Err(Error.TypeMismatch("expected Int for i64")),
+        }
+    }
+}
+
+impl FromValue for i32 {
+    fn from_value(move v: Value) -> Result<i32, Error> {
+        let x: i64 = fv<i64>(move v)?
+        if x < -2_147_483_648i64 || x > 2_147_483_647i64 { return Result.Err(Error.TypeMismatch("value overflows i32")) }
+        Result.Ok(x.to_i32())
+    }
+}
+
+impl FromValue for i16 {
+    fn from_value(move v: Value) -> Result<i16, Error> {
+        let x: i64 = fv<i64>(move v)?
+        if x < -32768i64 || x > 32767i64 { return Result.Err(Error.TypeMismatch("value overflows i16")) }
+        Result.Ok(x.to_i16())
+    }
+}
+
+impl FromValue for i8 {
+    fn from_value(move v: Value) -> Result<i8, Error> {
+        let x: i64 = fv<i64>(move v)?
+        if x < -128i64 || x > 127i64 { return Result.Err(Error.TypeMismatch("value overflows i8")) }
+        Result.Ok(x.to_i8())
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(move v: Value) -> Result<f64, Error> {
+        match move v {
+            .Float(x) => Result.Ok(x),
+            .UInt(x) => Result.Ok(x.to_f64()),
+            .Int(x) => Result.Ok(x.to_f64()),
+            _ => Result.Err(Error.TypeMismatch("expected Float for f64")),
+        }
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(move v: Value) -> Result<f32, Error> {
+        let x: f64 = fv<f64>(move v)?
+        Result.Ok(x.to_f32())
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(move v: Value) -> Result<bool, Error> {
+        match move v {
+            .Bool(b) => Result.Ok(b),
+            .UInt(x) => if x == 0u64 { Result.Ok(false) } else if x == 1u64 { Result.Ok(true) } else { Result.Err(Error.TypeMismatch("expected 0 or 1 for bool")) },
+            .Int(x) => if x == 0i64 { Result.Ok(false) } else if x == 1i64 { Result.Ok(true) } else { Result.Err(Error.TypeMismatch("expected 0 or 1 for bool")) },
+            _ => Result.Err(Error.TypeMismatch("expected Bool for bool")),
+        }
+    }
+}
+
+impl FromValue for str {
+    fn from_value(move v: Value) -> Result<str, Error> {
+        match move v {
+            .Str(s) => Result.Ok(move s),
+            .Bytes(b) => {
+                let parsed: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(b.view_of())?) } catch { e => .Err(e) }
+                match parsed {
+                    .Ok(s) => Result.Ok(move s),
+                    .Err(_) => Result.Err(Error.TypeMismatch("bytes are not valid UTF-8")),
+                }
+            }
+            _ => Result.Err(Error.TypeMismatch("expected String for str")),
+        }
+    }
+}
+
+/// Consumes a String/Bytes value into raw bytes.
+pub fn Value.into_bytes(move v: Value) -> Result<Vec<u8>, Error> {
+    match move v {
+        .Bytes(b) => Result.Ok(move b),
+        .Str(s) => Result.Ok(std.bytes.of_str(s)),
+        _ => Result.Err(Error.TypeMismatch("expected String/Bytes for raw bytes")),
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(move v: Value) -> Result<Option<T>, Error> {
+        match move v {
+            .Null => Result.Ok(Option.None),
+            other => {
+                match T.from_value(move other) {
+                    .Ok(x) => Result.Ok(Option.Some(move x)),
+                    .Err(e) => Result.Err(move e),
+                }
+            }
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(move v: Value) -> Result<Vec<T>, Error> {
+        match move v {
+            .Array(items) => {
+                let out: Vec<T> = Vec.with_capacity<T>(items.len())
+                for item in move items {
+                    match T.from_value(move item) {
+                        .Ok(x) => out.push(move x),
+                        .Err(e) => return Result.Err(move e),
+                    }
+                }
+                Result.Ok(move out)
+            }
+            _ => Result.Err(Error.TypeMismatch("expected Array for Vec<T>")),
+        }
+    }
+}
+
+/// Consumes `c` and converts every decoded value to `T`.
+pub fn Column.into_values<T: FromValue>(move c: Column) -> Result<Vec<T>, Error> {
+    let Column { name: _, type_name: _, data } = move c
+    let out: Vec<T> = Vec.with_capacity<T>(data.len())
+    for v in move data {
+        match T.from_value(move v) {
+            .Ok(x) => out.push(move x),
+            .Err(e) => return Result.Err(move e),
+        }
+    }
+    Result.Ok(move out)
+}
+
+/// Consumes `b`, finds column `name`, and returns its values converted to `T`.
+pub fn Block.column_typed<T: FromValue>(move b: Block, name: str) -> Result<Vec<T>, Error> {
+    let Block { columns } = move b
+    for c in move columns {
+        if c.name == name {
+            return c.into_values<T>()
+        }
+    }
+    Result.Err(Error.TypeMismatch("column not found: ${name}"))
+}
+
+/// Consumes `r` and converts column `name` from every block into one `Vec<T>`.
+pub fn QueryResult.column_typed<T: FromValue>(move r: QueryResult, name: str) -> Result<Vec<T>, Error> {
+    let QueryResult { columns: _, blocks, progress: _, profile: _ } = move r
+    let out: Vec<T> = Vec.new<T>()
+    let matched: bool = false
+    for block in move blocks {
+        let Block { columns } = move block
+        for c in move columns {
+            if c.name == name {
+                matched = true
+                match c.into_values<T>() {
+                    .Ok(vals) => {
+                        for v in move vals { out.push(move v) }
+                    }
+                    .Err(e) => return Result.Err(move e),
+                }
+            }
+        }
+    }
+    if !matched {
+        return Result.Err(Error.TypeMismatch("column not found: ${name}"))
+    }
+    Result.Ok(move out)
+}

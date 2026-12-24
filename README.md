@@ -518,6 +518,31 @@ wire bytes are cheap and compression adds CPU; over real networks LZ4/ZSTD reduc
 default stays `Compression.None`; enable `.Lz4`/`.Zstd` or `compression=lz4` for bandwidth-bound
 links.
 
+### JSON
+
+Measured with a `(id UInt64, payload JSON)` Memory table and an identical String table, 200,000
+rows of a 113-byte nested payload (`uid`, `event`, `price`, `tags`, `meta`; 22.7 MB payload
+total), best of 3 runs, uncompressed:
+
+| Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
+|---|---|---|
+| `INSERT` | 210 ms (~0.95M rows/s, ~103 MiB/s payload) | 51 ms (~3.9M rows/s, ~421 MiB/s payload) |
+| `SELECT` buffered (`ORDER BY id`) | 118 ms (~1.70M rows/s, ~184 MiB/s payload) | 31 ms (~6.4M rows/s, ~689 MiB/s payload) |
+| `SELECT` streaming (`query_each_block`) | 114 ms (~1.76M rows/s) | 41 ms (~4.9M rows/s) |
+
+The gap is ClickHouse's server-side JSON parsing and text serialization, not the client:
+`SELECT id, toString(payload) FROM ...` takes ~124 ms, the same as selecting the JSON column.
+The connector decodes a JSON column by moving one `Value.Json(str)` per row with no DOM parse;
+on top of a JSON `SELECT`:
+
+- `@derive(clickhouse.Row)` with a raw `str` field: 124 ms (~1.61M rows/s).
+- `@clickhouse.Row(json: true)` typed `std.json` decode: 226 ms (~0.89M rows/s, ~0.5 µs/row).
+- `std.json.Value` DOM field: 316 ms (~0.63M rows/s, ~1 µs/row).
+
+With 113-byte payloads, compression adds CPU without reducing bytes much (LZ4: 210 ms insert /
+143 ms select; ZSTD: 235 ms insert / 130 ms select); `Compression.None` is fastest locally,
+while LZ4/ZSTD pay off for larger JSON documents or real networks.
+
 ### Pool and streaming
 
 Pool acquire/release overhead (no query) and pooled `SELECT 1` throughput:

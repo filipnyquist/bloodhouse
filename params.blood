@@ -117,6 +117,8 @@ priv fn sql_literal(move v: Value) -> str fails { Error } {
             out
         }
         .Map(_) => fail Error.Unsupported("Map values are not supported as query parameters"),
+        .Decimal(s) => s.clone(),
+        .BigInt(s) => s.clone(),
     }
 }
 
@@ -152,5 +154,7 @@ pub fn format_param_value(move v: Value) -> str fails { Error } {
         .DateTime(secs) => "'${format_datetime_utc(secs)?}'",
         .DateTime64(ticks) => "'${std.text.show<i64>(ticks)}'",
         .Uuid(bytes) => "'${format_uuid(bytes)}'",
+        .Decimal(s) => "'${s}'",
+        .BigInt(s) => "'${s}'",
     }
 }

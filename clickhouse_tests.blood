@@ -237,9 +237,9 @@ test "parse_type_name parses supported nested types" {
         .Map { key, value: _ } => assert key.view() is TypeSpec.String,
         _ => assert false,
     }
-    let unsupported: Option<TypeSpec> = try { .Some(parse_type_name("Decimal(10, 2)")?) } catch {
+    let unsupported: Option<TypeSpec> = try { .Some(parse_type_name("Dynamic")?) } catch {
         Error.UnsupportedType(name) => {
-            assert name == "Decimal(10, 2)"
+            assert name == "Dynamic"
             .None
         },
         e => fail e,
@@ -296,5 +296,232 @@ test "live query parameters cover scalars, dates and arrays of strings" {
         assert rows[0u64][5u64] == Value.DateTime(1_700_000_000i64)
         assert rows[0u64][6u64] == Value.Uuid(u)
         assert rows[0u64][7u64] == Value.Array([Value.Str("a'b"), Value.Str("c")])
+    }
+}
+
+priv fn ch_vec(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() { v.push(bytes[i]) }
+    v
+}
+
+test "city_hash128 matches CityHash 1.0.2 reference vectors" {
+    assert city_hash128([]) == (0x3df09dfc64c09a2bu64, 0x3cb540c392e51e29u64)
+    assert city_hash128(ch_vec("a")) == (0xd27139a1afe01ad0u64, 0xfd7e8ee2e4c86cf6u64)
+    assert city_hash128(ch_vec("abc")) == (0x900ff195577748feu64, 0x13a9176355b20d7eu64)
+    assert city_hash128(ch_vec("hello world")) == (0x7dfb52dd24b29c7bu64, 0x0f6075c357e384d0u64)
+    assert city_hash128(ch_vec("12345678")) == (0x1d7757a6dd6fd9f3u64, 0x7282a0f9c3847a18u64)
+    assert city_hash128(ch_vec("0123456789abcdef")) == (0xc52ea1adb29e4800u64, 0x7369a2fab076de4cu64)
+    assert city_hash128(ch_vec("0123456789abcdefg")) == (0x202565a0be8edb3eu64, 0x418babcd28f764dfu64)
+
+    let s32: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 { s32.push((97u64 + (i % 26u64)).to_u8()) }
+    assert city_hash128(s32.view_of()) == (0xf0c41c126c85de59u64, 0x729e84e70d2a5cc4u64)
+
+    let s33: Vec<u8> = Vec.with_capacity<u8>(33u64)
+    for i in 0u64..32u64 { s33.push((97u64 + (i % 26u64)).to_u8()) }
+    s33.push(122u8)
+    assert city_hash128(s33.view_of()) == (0x93fed53e167c443fu64, 0x0f53c4648721e64du64)
+
+    let s127: Vec<u8> = Vec.with_capacity<u8>(127u64)
+    for i in 0u64..127u64 { s127.push(((i * 37u64 + 11u64) & 255u64).to_u8()) }
+    assert city_hash128(s127.view_of()) == (0x7cf86245f903cde8u64, 0x727b0927f7f85a17u64)
+
+    let s128: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    for i in 0u64..127u64 { s128.push(((i * 37u64 + 11u64) & 255u64).to_u8()) }
+    s128.push(113u8)
+    assert city_hash128(s128.view_of()) == (0xa0ed069ea890559eu64, 0x045f7f87b382a074u64)
+
+    let s129: Vec<u8> = Vec.with_capacity<u8>(129u64)
+    for i in 0u64..127u64 { s129.push(((i * 37u64 + 11u64) & 255u64).to_u8()) }
+    s129.push(113u8)
+    s129.push(114u8)
+    assert city_hash128(s129.view_of()) == (0x1202e0cea036e595u64, 0x60172273678ca4b4u64)
+
+    let s256: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for i in 0u64..256u64 { s256.push(((i * 13u64 + 7u64) & 255u64).to_u8()) }
+    assert city_hash128(s256.view_of()) == (0x21f08f79100d5811u64, 0x790f2129319eb51au64)
+
+    let s1024: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for i in 0u64..1024u64 { s1024.push(((i * 7u64 + 3u64) & 255u64).to_u8()) }
+    assert city_hash128(s1024.view_of()) == (0x2844a44581ec00d2u64, 0xc2fd76639f85e51eu64)
+}
+
+priv fn compression_case(url: str, comp: Compression) -> () needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let chunk: str = "0123456789"
+    let big: str = ""
+    for _ in 0u64..40u64 { big.push(chunk) }
+    assert big.len() == 400u64
+    let n: u64 = 3000u64
+    let cfg: Config = Config.from_url(url)?
+    cfg.compression = comp
+    cfg.insert_block_rows = 100000u64
+    let conn: Conn = connect(cfg)?
+    defer conn.close()
+    let _ = conn.execute("DROP TABLE IF EXISTS blood_comp_test")?
+    let _ = conn.execute("CREATE TABLE blood_comp_test (id UInt64, s String, v UInt64) ENGINE = Memory")?
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(n)
+    for i in 0u64..n {
+        rows.push([Value.UInt(i), Value.Str(big.clone()), Value.UInt(i * 3u64)])
+    }
+    let inserted: u64 = conn.insert_rows("INSERT INTO blood_comp_test (id, s, v) VALUES", rows)?
+    assert inserted == n
+    let stats: QueryResult = conn.query("SELECT count(), sum(v), sum(length(s)) FROM blood_comp_test")?
+    let sr: Vec<Vec<Value>> = stats.rows()
+    let sum_v: u64 = n * (n - 1u64) / 2u64 * 3u64
+    assert sr.len() == 1u64
+    assert sr[0u64][0u64] == Value.UInt(n)
+    assert sr[0u64][1u64] == Value.UInt(sum_v)
+    assert sr[0u64][2u64] == Value.UInt(n * 400u64)
+    let all: QueryResult = conn.query("SELECT id, s, v FROM blood_comp_test ORDER BY id")?
+    assert all.rows_len() == n
+    assert all.blocks.len() > 0u64
+    let got: Vec<Vec<Value>> = all.rows()
+    assert got.len() == n
+    assert got[0u64][0u64] == Value.UInt(0u64)
+    assert got[n - 1u64][0u64] == Value.UInt(n - 1u64)
+    match got[1234u64][1u64].clone() {
+        .Str(s) => assert s.len() == 400u64 && s == big,
+        _ => assert false,
+    }
+    assert got[2999u64][2u64] == Value.UInt(2999u64 * 3u64)
+}
+
+test "live compression round-trip for None, LZ4 and ZSTD" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        compression_case(url, Compression.None)?
+        compression_case(url, Compression.Lz4)?
+        compression_case(url, Compression.Zstd)?
+    }
+}
+
+test "bigint and decimal serialization round-trips" {
+    let u128_max: str = "340282366920938463463374607431768211455"
+    let b: Vec<u8> = bigint_parse(u128_max, 16u64, false)?
+    assert b.len() == 16u64
+    let all_ff: bool = for i in 0u64..16u64 { if b[i] != 255u8 { break false } } else { true }
+    assert all_ff
+    assert bigint_format(b.view_of(), false) == u128_max
+
+    let i128_min: str = "-170141183460469231731687303715884105728"
+    let bm: Vec<u8> = bigint_parse(i128_min, 16u64, true)?
+    assert bm[0u64] == 0u8 && bm[15u64] == 128u8
+    assert bigint_format(bm.view_of(), true) == i128_min
+    let i128_max: str = "170141183460469231731687303715884105727"
+    assert bigint_format(bigint_parse(i128_max, 16u64, true)?.view_of(), true) == i128_max
+
+    let i256_min: str = "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+    assert bigint_format(bigint_parse(i256_min, 32u64, true)?.view_of(), true) == i256_min
+    let u256_max: str = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert bigint_format(bigint_parse(u256_max, 32u64, false)?.view_of(), false) == u256_max
+
+    assert bigint_format(bigint_parse("-1", 4u64, true)?.view_of(), true) == "-1"
+    assert bigint_parse("-128", 4u64, true)? == ch_vec([128u8, 255u8, 255u8, 255u8])
+    assert bigint_format(bigint_parse("00042", 4u64, true)?.view_of(), true) == "42"
+
+    let overflow: Option<Vec<u8>> = try { .Some(bigint_parse("170141183460469231731687303715884105728", 16u64, true)?) } catch {
+        Error.TypeMismatch(msg) => {
+            assert std.text.contains(msg, "overflows")
+            .None
+        },
+        e => fail e,
+    }
+    assert overflow is .None
+    let neg_unsigned: Option<Vec<u8>> = try { .Some(bigint_parse("-1", 4u64, false)?) } catch {
+        Error.TypeMismatch(_) => .None,
+        e => fail e,
+    }
+    assert neg_unsigned is .None
+
+    assert decimal_format(decimal_parse("12.34", 8u64, 2u8)?.view_of(), 2u8) == "12.34"
+    assert decimal_format(decimal_parse("-0.05", 8u64, 2u8)?.view_of(), 2u8) == "-0.05"
+    assert decimal_format(decimal_parse("5", 8u64, 4u8)?.view_of(), 4u8) == "5.0000"
+    assert decimal_format(decimal_parse("123.4", 8u64, 4u8)?.view_of(), 4u8) == "123.4000"
+    assert decimal_format(decimal_parse("-0", 8u64, 2u8)?.view_of(), 2u8) == "0.00"
+    let d128_val: str = "12345678901234567890123456789012.345678"
+    assert decimal_format(decimal_parse(d128_val, 16u64, 6u8)?.view_of(), 6u8) == d128_val
+    let d256_val: str = "123456789012345678901234567890123456789012345678901234567890.1234567890"
+    assert decimal_format(decimal_parse(d256_val, 32u64, 10u8)?.view_of(), 10u8) == d256_val
+
+    let too_precise: Option<Vec<u8>> = try { .Some(decimal_parse("1.234", 8u64, 2u8)?) } catch {
+        Error.TypeMismatch(_) => .None,
+        e => fail e,
+    }
+    assert too_precise is .None
+
+    assert (parse_type_name("Decimal(10, 2)")?) is .Decimal { width: 8u8, scale: 2u8 }
+    assert (parse_type_name("Decimal32(4)")?) is .Decimal { width: 4u8, scale: 4u8 }
+    assert (parse_type_name("Decimal128(6)")?) is .Decimal { width: 16u8, scale: 6u8 }
+    assert (parse_type_name("Decimal256(10)")?) is .Decimal { width: 32u8, scale: 10u8 }
+    assert (parse_type_name("Int128")?) is TypeSpec.Int128
+    assert (parse_type_name("UInt256")?) is TypeSpec.UInt256
+    assert (parse_type_name("Nullable(Nothing)")?) is .Nullable { inner: _ }
+    assert (parse_type_name("Nothing")?) is TypeSpec.Nothing
+    assert (parse_type_name("IntervalDay")?) is TypeSpec.Int64
+}
+
+priv fn bigtypes_case(url: str) -> () needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_bigtypes")?
+        let _ = conn.execute("CREATE TABLE blood_ch_bigtypes (id UInt8, d32 Decimal(9, 2), d64 Decimal(18, 4), d128 Decimal(38, 6), d256 Decimal(70, 10), i128 Int128, u128 UInt128, i256 Int256, u256 UInt256) ENGINE = Memory")?
+        let d256_v: str = "123456789012345678901234567890123456789012345678901234567890.1234567890"
+        let i128_min: str = "-170141183460469231731687303715884105728"
+        let u128_max: str = "340282366920938463463374607431768211455"
+        let i256_min: str = "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        let i256_max: str = "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+        let u256_max: str = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        let rows: Vec<Vec<Value>> = [
+            [
+                Value.UInt(1u64), Value.Decimal("-1234567.89"), Value.Decimal("-12345678901234.5678"),
+                Value.Decimal("12345678901234567890123456789012.345678"), Value.Decimal(d256_v.clone()),
+                Value.BigInt(i128_min.clone()), Value.BigInt(u128_max.clone()), Value.BigInt(i256_min.clone()), Value.BigInt(u256_max.clone()),
+            ],
+            [
+                Value.UInt(2u64), Value.Decimal("0.00"), Value.Decimal("0.0000"),
+                Value.Decimal("0.000000"), Value.Decimal("0.0000000000"),
+                Value.BigInt("170141183460469231731687303715884105727"), Value.BigInt("0"),
+                Value.BigInt(i256_max.clone()), Value.BigInt("0"),
+            ],
+        ]
+        let inserted: u64 = conn.insert_rows("INSERT INTO blood_ch_bigtypes (id, d32, d64, d128, d256, i128, u128, i256, u256) VALUES", rows)?
+        assert inserted == 2u64
+        let res: QueryResult = conn.query("SELECT id, d32, d64, d128, d256, i128, u128, i256, u256 FROM blood_ch_bigtypes ORDER BY id")?
+        assert res.columns.len() == 9u64
+        let got: Vec<Vec<Value>> = res.rows()
+        assert got.len() == 2u64
+        assert got[0u64][0u64] == Value.UInt(1u64)
+        assert got[0u64][1u64] == Value.Decimal("-1234567.89")
+        assert got[0u64][2u64] == Value.Decimal("-12345678901234.5678")
+        assert got[0u64][3u64] == Value.Decimal("12345678901234567890123456789012.345678")
+        assert got[0u64][4u64] == Value.Decimal(d256_v)
+        assert got[0u64][5u64] == Value.BigInt(i128_min)
+        assert got[0u64][6u64] == Value.BigInt(u128_max)
+        assert got[0u64][7u64] == Value.BigInt(i256_min)
+        assert got[0u64][8u64] == Value.BigInt(u256_max)
+        assert got[1u64][1u64] == Value.Decimal("0.00")
+        assert got[1u64][4u64] == Value.Decimal("0.0000000000")
+        assert got[1u64][5u64] == Value.BigInt("170141183460469231731687303715884105727")
+        assert got[1u64][6u64] == Value.BigInt("0")
+        assert got[1u64][7u64] == Value.BigInt(i256_max)
+
+        let special: QueryResult = conn.query("SELECT CAST(NULL AS Nullable(Nothing)) AS n, toIntervalDay(3) AS d")?
+        let sr: Vec<Vec<Value>> = special.rows()
+        assert sr.len() == 1u64
+        assert sr[0u64][0u64] == Value.Null
+        assert sr[0u64][1u64] == Value.Int(3i64)
+}
+
+test "live Decimal, 128/256-bit integer, Nothing and Interval round-trip" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        bigtypes_case(url)?
     }
 }

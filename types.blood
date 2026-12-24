@@ -27,6 +27,10 @@ pub enum Value {
     Array(Vec<Value>),
     Tuple(Vec<Value>),
     Map(Vec<(Value, Value)>),
+    /// Decimal value formatted with the column's scale (`"12.34"`, `"0.05"`).
+    Decimal(str),
+    /// Signed/unsigned 128- or 256-bit integer in decimal (`"-170141183460..."`).
+    BigInt(str),
 }
 
 /// True for [[Value.Null]].
@@ -45,6 +49,10 @@ pub enum TypeSpec {
     Int16,
     Int32,
     Int64,
+    Int128,
+    UInt128,
+    Int256,
+    UInt256,
     Float32,
     Float64,
     Bool,
@@ -64,6 +72,10 @@ pub enum TypeSpec {
     LowCardinality { inner: Box<TypeSpec> },
     Tuple { items: Vec<TypeSpec> },
     Map { key: Box<TypeSpec>, value: Box<TypeSpec> },
+    /// `Decimal32/64/128/256(S)` and `Decimal(P, S)`; `width` is bytes (4, 8, 16, 32).
+    Decimal { width: u8, scale: u8 },
+    /// ClickHouse `Nothing` / `Null` (zero-width values; usually inside `Nullable`).
+    Nothing,
 }
 
 /// Column name and declared ClickHouse type from a result header.
@@ -296,6 +308,18 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
     if s == "Int16" { return .Int16 }
     if s == "Int32" { return .Int32 }
     if s == "Int64" { return .Int64 }
+    if s == "Int128" { return .Int128 }
+    if s == "UInt128" { return .UInt128 }
+    if s == "Int256" { return .Int256 }
+    if s == "UInt256" { return .UInt256 }
+    if s == "Nothing" || s == "Null" { return .Nothing }
+    if s == "IntervalYear" || s == "IntervalQuarter" || s == "IntervalMonth"
+        || s == "IntervalWeek" || s == "IntervalDay" || s == "IntervalHour"
+        || s == "IntervalMinute" || s == "IntervalSecond" || s == "IntervalMillisecond"
+        || s == "IntervalMicrosecond" || s == "IntervalNanosecond"
+    {
+        return .Int64
+    }
     if s == "Float32" { return .Float32 }
     if s == "Float64" { return .Float64 }
     if s == "Bool" { return .Bool }
@@ -356,6 +380,41 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
         let args: Vec<str> = split_type_args(inner)
         if args.len() != 2u64 { fail Error.Protocol("malformed Map type: ${s}") }
         return .Map { key: Box.new(parse_type_name(args[0u64])?), value: Box.new(parse_type_name(args[1u64])?) }
+    }
+    if strip_wrapper(s, "Decimal32(") is .Some(inner) {
+        let sc: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed Decimal32 type: ${s}")
+        if sc > 9u64 { fail Error.Protocol("Decimal32 scale out of range: ${s}") }
+        return .Decimal { width: 4u8, scale: sc.to_u8() }
+    }
+    if strip_wrapper(s, "Decimal64(") is .Some(inner) {
+        let sc: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed Decimal64 type: ${s}")
+        if sc > 18u64 { fail Error.Protocol("Decimal64 scale out of range: ${s}") }
+        return .Decimal { width: 8u8, scale: sc.to_u8() }
+    }
+    if strip_wrapper(s, "Decimal128(") is .Some(inner) {
+        let sc: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed Decimal128 type: ${s}")
+        if sc > 38u64 { fail Error.Protocol("Decimal128 scale out of range: ${s}") }
+        return .Decimal { width: 16u8, scale: sc.to_u8() }
+    }
+    if strip_wrapper(s, "Decimal256(") is .Some(inner) {
+        let sc: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed Decimal256 type: ${s}")
+        if sc > 76u64 { fail Error.Protocol("Decimal256 scale out of range: ${s}") }
+        return .Decimal { width: 32u8, scale: sc.to_u8() }
+    }
+    if strip_wrapper(s, "Decimal(") is .Some(inner) {
+        let args: Vec<str> = split_type_args(inner)
+        if args.len() != 2u64 { fail Error.Protocol("malformed Decimal type: ${s}") }
+        let p: u64 = parse_unsigned_digits(args[0u64]) ?? fail Error.Protocol("malformed Decimal precision: ${s}")
+        let sc: u64 = parse_unsigned_digits(args[1u64]) ?? fail Error.Protocol("malformed Decimal scale: ${s}")
+        if p == 0u64 || sc > p {
+            fail Error.Protocol("invalid Decimal precision/scale: ${s}")
+        }
+        let width: u64 = if p <= 9u64 { 4u64 }
+            else if p <= 18u64 { 8u64 }
+            else if p <= 38u64 { 16u64 }
+            else if p <= 76u64 { 32u64 }
+            else { fail Error.UnsupportedType(s) }
+        return .Decimal { width: width.to_u8(), scale: sc.to_u8() }
     }
     if strip_wrapper(s, "SimpleAggregateFunction(") is .Some(inner) {
         let args: Vec<str> = split_type_args(inner)
@@ -421,6 +480,22 @@ pub fn Value.as_bool(v: Value) -> Option<bool> {
 pub fn Value.as_str(v: Value) -> Option<str> {
     match v {
         .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The string of `Value.Decimal`, or `None` for another variant.
+pub fn Value.as_decimal(v: Value) -> Option<str> {
+    match v {
+        .Decimal(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The string of `Value.BigInt`, or `None` for another variant.
+pub fn Value.as_bigint(v: Value) -> Option<str> {
+    match v {
+        .BigInt(s) => .Some(s.clone()),
         _ => .None,
     }
 }

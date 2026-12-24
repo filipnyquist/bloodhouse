@@ -25,14 +25,17 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
   prepared `Data` packets and sample-block type validation.
 - Server exceptions decoded into [[ServerError]] with ClickHouse error code, name, message,
   stack trace, and nested exceptions.
-- No compression: both directions use uncompressed native blocks (`compression = 0`).
+- Native protocol compression with LZ4 (`0x82`) and ZSTD (`0x90`): CityHash 1.0.2 128-bit
+  checksums on framed blocks, up to 1 MiB uncompressed per outgoing frame; incoming frames of
+  either method are decompressed transparently (including frames spanning block boundaries).
+  `Conn.query`/`insert_rows` honor `Config.compression` (`None`, `Lz4`, or `Zstd`).
 
 ## Quick start
 
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.1.0
+blood pkg add github:filipnyquist/bloodhouse@v0.2.0
 ```
 
 Paste the printed lines into `package.blood`, or write them by hand:
@@ -43,7 +46,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.2.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -93,6 +96,7 @@ let cfg = clickhouse.Config {
     connect_timeout_ms: 10_000u64
     send_receive_timeout_ms: 0u64   // 0 = unlimited; set max_execution_time server-side
     insert_block_rows: 8192u64
+    compression: clickhouse.Compression.None  // .None, .Lz4, or .Zstd
     settings: [clickhouse.Setting { name: "max_threads", value: "4" }]
 }
 ```
@@ -101,7 +105,8 @@ let cfg = clickhouse.Config {
 
 - `clickhouse://[user[:password]@]host[:port][/database][?query]`
 - `clickhouses://...` (TLS; default port `9440`)
-- Query parameters: `connect_timeout` (ms), `send_receive_timeout` (ms), `secure=true|false`.
+- Query parameters: `connect_timeout` (ms), `send_receive_timeout` (ms), `secure=true|false`,
+  `compression=none|lz4|zstd`.
 
 `Config.show` redacts `password` as `"<REDACTED>"`.
 
@@ -214,19 +219,26 @@ the client drains the server's `ProfileEvents` packet after each block.
 | `LowCardinality(T)` | inner value type | inner value type (dictionary-encoded) |
 | `LowCardinality(Nullable(T))` | `Null` or inner value | `Null` or inner value |
 | `SimpleAggregateFunction(f, T)` | inner `T` | inner `T` |
+| `Decimal(P, S)`, `Decimal32/64/128/256(S)` | `Decimal(str)` with exactly `S` fractional digits | `Decimal`, `Str`, `Int`, `UInt` |
+| `Int128`, `UInt128`, `Int256`, `UInt256` | `BigInt(str)` decimal | `BigInt`, `Str`, `Int`, `UInt` |
+| `Nothing`, `Null` | `Null` (one zero byte per value on the wire) | any value (writes zero) |
+| `IntervalYear`…`IntervalNanosecond` | `Int(i64)` | `Int`, `UInt` |
 
 `Value` implements `std.Show` and `std.Eq` (bitwise float equality, deep structural equality).
 Type strings are parsed by `parse_type_name` into [[TypeSpec]]; unsupported types fail with
 `Error.UnsupportedType(type_name)` rather than silently mis-decoding.
 
-Not yet supported: `Decimal32/64/128`, `Int128/256`/`UInt128/256`, `JSON`/`Object('json')`,
-`Dynamic`, `Variant`, `AggregateFunction`, `Nested`, `Nothing`, `Interval*`, custom/sparse
-serialization, and protocol compression (`LZ4`/`ZSTD`).
+`Decimal(P, S)` maps to 4 bytes for `P <= 9`, 8 bytes for `P <= 18`, 16 bytes for `P <= 38`,
+and 32 bytes for `P <= 76`. Decimal strings are parsed and formatted with exact fixed-width
+big-integer arithmetic; decimal columns are signed.
+
+Not yet supported: `JSON`/`Object('json')`, `Dynamic`, `Variant`, `AggregateFunction`,
+`Nested` (ClickHouse flattens it into separate array columns), and custom/sparse serialization.
 
 ## Errors
 
 `Error` variants: `Config`, `Io`, `Tls`, `Protocol`, `Server(ServerError)`, `Closed`,
-`Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`.
+`Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`, `Compression`.
 
 `ServerError` carries `code: i32`, `name`, `message`, `stack_trace`, and `nested`.
 `ServerError.is_auth()` and `ServerError.is_timeout()` are convenience checks. A server
@@ -263,19 +275,45 @@ CLICKHOUSE_TEST_CA=/path/to/ca.crt \
 blood test
 ```
 
-The live tests create `blood_ch_types`, exercise every supported type through `INSERT` and
-`SELECT`, check query parameters, and run TLS handshake/query/ping.
+The live tests create `blood_ch_types` and `blood_ch_bigtypes`, exercise every supported type
+(including Decimals, 128/256-bit integers, Nothing and Interval) through `INSERT` and `SELECT`,
+check query parameters, test LZ4/ZSTD compression round-trips (including multi-frame blocks),
+and run TLS handshake/query/ping.
 
 ## Performance
 
 Measured against ClickHouse 26.12 in Docker on a shared 28-core Linux host, `ENGINE = Memory`
-table `(id UInt64, name String, score Float64, ts DateTime)`:
+table `(id UInt64, name String, score Float64, ts DateTime)`, 200,000 rows, 4 columns, one
+connection:
 
-| Operation | Result |
-|---|---|
-| `INSERT` 200,000 rows in 4 columns (25 blocks of 8,192) | 113 ms — ~1.76M rows/s |
-| `SELECT` 200,000 rows × 4 columns (decode all blocks, `ORDER BY id`) | 348 ms — ~573k rows/s |
+| Operation | `Compression.None` | `Compression.Lz4` | `Compression.Zstd` |
+|---|---|---|---|
+| `INSERT` 200,000 rows (25 blocks of 8,192) | 105 ms (~1.90M rows/s) | 66 ms (~3.03M rows/s) | 89 ms (~2.25M rows/s) |
+| `SELECT` 200,000 rows × 4 cols (`ORDER BY id`) | 345 ms (~580k rows/s) | 41 ms (~4.88M rows/s) | 40 ms (~5.00M rows/s) |
+| 2,000 × `SELECT 1, 'hello'` (small-query latency) | 1,230 ms (~615 µs/query) | 1,517 ms (~759 µs/query) | 1,361 ms (~681 µs/query) |
 
-These are single connection, uncompressed protocol numbers; the client decodes every cell into
-an owned `Value`, so string/collection columns allocate per value. Results are buffered in
-`QueryResult.blocks`, so bound large scans with `LIMIT`/filters or query columns you need.
+Compression pays off on bulk transfers (the select above becomes ~8.5× faster over loopback);
+for many tiny queries the uncompressed path avoids per-query framing overhead, so the default
+stays `Compression.None`. Enable `.Lz4` (or `.Zstd`), or pass `compression=lz4` in the URL, for
+scans and bulk inserts.
+
+The client decodes every cell into an owned `Value`, so string/collection columns allocate per
+value. Results are buffered in `QueryResult.blocks`, so bound large scans with `LIMIT`/filters
+or query only the columns you need.
+
+### Compression internals
+
+Each compressed frame on the wire is:
+
+```
+CityHash128(frame)[low64 LE, high64 LE]  (16 bytes)
+method byte                              (0x82 LZ4, 0x90 ZSTD)
+size_with_header                         (u32 LE, = 9 + payload.len)
+uncompressed_size                        (u32 LE)
+payload
+```
+
+`cityhash.blood` implements CityHash 1.0.2 (validated against the upstream C++ implementation),
+`compression.blood` frames payloads with `pkg/lz4` raw blocks or `std.compress.zstd` frames, and
+`bigint.blood` provides the fixed-width decimal/int serialization used by Decimals and
+128/256-bit integers.

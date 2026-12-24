@@ -6,6 +6,14 @@ pub const DEFAULT_PORT: u16 = 9000u16
 /// Default TLS native protocol port.
 pub const DEFAULT_SECURE_PORT: u16 = 9440u16
 
+/// Native block compression method (`Compression.DISABLED` vs enabled with this codec).
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None,
+    Lz4,
+    Zstd,
+}
+
 /// One ClickHouse query setting sent with every `Query` packet.
 @derive(Eq, Show)
 pub struct Setting {
@@ -30,6 +38,8 @@ pub struct Config {
     pub send_receive_timeout_ms: u64 = 0u64,
     /// Rows encoded into each `Data` block during `INSERT`.
     pub insert_block_rows: u64 = 8192u64,
+    /// Block compression method for queries and inserts (wire format `Compression` flag).
+    pub compression: Compression = .None,
     /// Session settings applied to every query; per-query settings override these.
     pub settings: Vec<Setting> = [],
 }
@@ -52,6 +62,8 @@ impl std.Show for Config {
         s.push_u64(x.send_receive_timeout_ms)
         s.push(", insert_block_rows: ")
         s.push_u64(x.insert_block_rows)
+        s.push(", compression: ")
+        std.Show.show(x.compression, mut s)
         s.push(", settings: ")
         std.Show.show(x.settings, mut s)
         s.push(" }")
@@ -138,6 +150,13 @@ priv fn parse_timeout_ms(val: str, label: str) -> u64 fails { Error } {
     }
 }
 
+priv fn parse_compression(val: str) -> Compression fails { Error } {
+    if std.text.eq_ignore_ascii_case(val, "none") || std.text.eq_ignore_ascii_case(val, "off") { return .None }
+    if std.text.eq_ignore_ascii_case(val, "lz4") { return .Lz4 }
+    if std.text.eq_ignore_ascii_case(val, "zstd") { return .Zstd }
+    fail Error.Config("invalid compression method: ${val} (expected none, lz4, or zstd)")
+}
+
 priv fn parse_secure_flag(val: str) -> bool fails { Error } {
     if std.text.eq_ignore_ascii_case(val, "1") || std.text.eq_ignore_ascii_case(val, "true") { return true }
     if std.text.eq_ignore_ascii_case(val, "0") || std.text.eq_ignore_ascii_case(val, "false") { return false }
@@ -207,6 +226,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
     }
     let connect_timeout_ms: u64 = 10_000u64
     let send_receive_timeout_ms: u64 = 0u64
+    let compression: Compression = .None
     let secure_override: bool = secure
     if parsed.query is .Some(q) {
         let qlen: u64 = q.len()
@@ -223,6 +243,8 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
                     send_receive_timeout_ms = parse_timeout_ms(v, "send_receive_timeout")?
                 } else if k == "secure" {
                     secure_override = parse_secure_flag(v)?
+                } else if k == "compression" {
+                    compression = parse_compression(v)?
                 } else {
                     fail Error.Config("unknown ClickHouse URL parameter '${k}'")
                 }
@@ -240,6 +262,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
         connect_timeout_ms,
         send_receive_timeout_ms,
         insert_block_rows: 8192u64,
+        compression,
     }
     validate_config(cfg)?
     cfg

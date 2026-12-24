@@ -34,4 +34,5 @@ pub enum Error {
     UnsupportedType(str),
     TypeMismatch(str),
     Unsupported(str),
+    Compression(str),
 }

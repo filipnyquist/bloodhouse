@@ -82,6 +82,12 @@ pub linear struct Conn {
     priv timeout_ms: u64,
     priv insert_block_rows: u64,
     priv base_settings: Vec<Setting>,
+    priv compression: Compression,
+    priv in_compressed: bool,
+    priv raw_rx: std.bytes.Bytes,
+    priv raw_pos: u64,
+    priv dec: std.bytes.Bytes,
+    priv dec_pos: u64,
     priv closed: bool,
     pub server: ServerInfo,
     pub revision: u64,
@@ -111,9 +117,25 @@ priv fn conn_compact(mut c: Conn) {
     }
 }
 
-priv fn conn_need(mut c: Conn, n: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn comp_on(c: Conn) -> bool {
+    if c.compression is Compression.None { false } else { true }
+}
+
+priv fn conn_need(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if n > MAX_FIELD_BYTES {
         fail Error.Protocol("field exceeds maximum size: ${n} bytes")
+    }
+    if c.in_compressed {
+        while c.rx.len() - c.pos < n {
+            if c.closed { fail Error.Closed }
+            conn_compact(mut c)
+            let before: u64 = c.rx.len()
+            decompress_one_frame(mut c)?
+            if c.rx.len() == before {
+                fail Error.Compression("compressed frame produced no data")
+            }
+        }
+        return
     }
     while c.rx.len() - c.pos < n {
         if c.closed { fail Error.Closed }
@@ -129,6 +151,154 @@ priv fn conn_need(mut c: Conn, n: u64) -> () needs { std.sys.Net, std.sys.Poll, 
     }
 }
 
+// ── Compressed block framing ────────────────────────────────────────────────
+
+priv fn raw_compact(mut c: Conn) {
+    if c.raw_pos == 0u64 { return }
+    let len: u64 = c.raw_rx.len()
+    if c.raw_pos >= len {
+        c.raw_rx.clear()
+        c.raw_pos = 0u64
+        return
+    }
+    if c.raw_pos >= READ_BUFFER_LIMIT {
+        let rem: u64 = len - c.raw_pos
+        c.raw_rx.copy_within(0u64, c.raw_pos, rem)
+        c.raw_rx.truncate(rem)
+        c.raw_pos = 0u64
+    }
+}
+
+priv fn raw_need(mut c: Conn, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if n > MAX_FIELD_BYTES {
+        fail Error.Protocol("field exceeds maximum size: ${n} bytes")
+    }
+    while c.raw_rx.len() - c.raw_pos < n {
+        if c.closed { fail Error.Closed }
+        raw_compact(mut c)
+        let have: u64 = c.raw_rx.len() - c.raw_pos
+        let want: u64 = n - have
+        let deadline: u64 = compute_deadline_ns(c.timeout_ms)
+        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.raw_rx, want, deadline, "timed out reading from ClickHouse server")?
+        if got == 0u64 {
+            c.closed = true
+            fail Error.Io("unexpected EOF from ClickHouse server")
+        }
+    }
+}
+
+priv fn raw_read_vec(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if n == 0u64 { return Vec.new<u8>() }
+    raw_need(mut c, n)?
+    let out: Vec<u8> = {
+        let view: [u8] = c.raw_rx.view_range(c.raw_pos, c.raw_pos + n)
+        std.slice.to_vec(view)
+    }
+    c.raw_pos += n
+    out
+}
+
+priv fn raw_read_u8(mut c: Conn) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    raw_need(mut c, 1u64)?
+    let v: u8 = c.raw_rx.byte(c.raw_pos)
+    c.raw_pos += 1u64
+    v
+}
+
+priv fn raw_read_u32(mut c: Conn) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    raw_need(mut c, 4u64)?
+    let v: u32 = {
+        let view: [u8] = c.raw_rx.view_range(c.raw_pos, c.raw_pos + 4u64)
+        std.bytes.load_u32_le(view, 0u64)
+    }
+    c.raw_pos += 4u64
+    v
+}
+
+priv fn raw_read_u64(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    raw_need(mut c, 8u64)?
+    let v: u64 = {
+        let view: [u8] = c.raw_rx.view_range(c.raw_pos, c.raw_pos + 8u64)
+        std.bytes.load_u64_le(view, 0u64)
+    }
+    c.raw_pos += 8u64
+    v
+}
+
+priv fn decompress_one_frame(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let csum_low: u64 = raw_read_u64(mut c)?
+    let csum_high: u64 = raw_read_u64(mut c)?
+    let method: u8 = raw_read_u8(mut c)?
+    let size_with_header: u64 = raw_read_u32(mut c)?.to_u64()
+    if size_with_header < 13u64 || size_with_header > MAX_COMPRESSED_FRAME {
+        fail Error.Compression("invalid compressed frame size ${size_with_header}")
+    }
+    let body_len: u64 = size_with_header - 5u64
+    let body: Vec<u8> = raw_read_vec(mut c, body_len)?
+    let uncompressed_size: u64 = std.bytes.load_u32_le(body.view_of(), 0u64).to_u64()
+    if uncompressed_size > MAX_UNCOMPRESSED_FRAME {
+        fail Error.Compression("compressed frame expands to ${uncompressed_size} bytes")
+    }
+    let check: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size_with_header)
+    check.push_byte(method)
+    check.push_u32_le(size_with_header.to_u32())
+    check.push_bytes(body.view_of())
+    let hash: (u64, u64) = city_hash128(check.view_of())
+    if hash.0 != csum_low || hash.1 != csum_high {
+        fail Error.Compression("compressed frame checksum mismatch")
+    }
+    let payload: [u8] = body.view_of()[4u64..body_len]
+    let decoded: Vec<u8> = decompress_payload(method, payload, uncompressed_size)?
+    if decoded.len() != uncompressed_size {
+        fail Error.Compression("compressed frame decoded ${decoded.len()} bytes, expected ${uncompressed_size}")
+    }
+    c.rx.push_bytes(decoded.view_of())
+}
+
+priv fn begin_compressed(mut c: Conn) {
+    let old_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+    let dec_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.dec, std.bytes.Bytes.new())
+    c.raw_rx = move old_rx
+    c.raw_pos = c.pos
+    c.rx = move dec_rx
+    c.pos = c.dec_pos
+    c.dec_pos = 0u64
+    c.in_compressed = true
+}
+
+priv fn end_compressed(mut c: Conn) {
+    let leftover: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+    let leftover_pos: u64 = c.pos
+    let raw_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.raw_rx, std.bytes.Bytes.new())
+    c.rx = move raw_rx
+    c.pos = c.raw_pos
+    c.raw_pos = 0u64
+    c.dec = move leftover
+    c.dec_pos = leftover_pos
+    c.in_compressed = false
+}
+
+priv fn read_compressed_block(mut c: Conn) -> Block needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    begin_compressed(mut c)
+    let res: Result<Block, Error> = try { .Ok(read_block(mut c)?) } catch { e => .Err(e) }
+    end_compressed(mut c)
+    match res {
+        .Ok(block) => block,
+        .Err(e) => fail e,
+    }
+}
+
+/// Appends a `Data` packet carrying `block` (compressed when configured) to `c.tx`.
+priv fn write_data_block(mut c: Conn, block: Block) fails { Error } {
+    put_varint(mut c.tx, CLIENT_DATA)
+    if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
+    if comp_on(c) {
+        encode_compressed_block(mut c.tx, c.revision, block, c.compression)?
+    } else {
+        encode_block(mut c.tx, c.revision, block)?
+    }
+}
+
 priv fn read_u8(mut c: Conn) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     conn_need(mut c, 1u64)?
     let v: u8 = c.rx.byte(c.pos)
@@ -137,7 +307,7 @@ priv fn read_u8(mut c: Conn) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 }
 
 priv fn read_bytes_vec(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if n == 0u64 { return [] }
+    if n == 0u64 { return Vec.new<u8>() }
     conn_need(mut c, n)?
     let out: Vec<u8> = {
         let view: [u8] = c.rx.view_range(c.pos, c.pos + n)
@@ -312,6 +482,7 @@ priv fn read_packet(mut c: Conn) -> Packet needs { std.sys.Net, std.sys.Poll, st
     let kind: u64 = read_varint(mut c)?
     if kind == SERVER_DATA {
         if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        if comp_on(c) { return .Data(read_compressed_block(mut c)?) }
         return .Data(read_block(mut c)?)
     }
     if kind == SERVER_EXCEPTION {
@@ -335,10 +506,12 @@ priv fn read_packet(mut c: Conn) -> Packet needs { std.sys.Net, std.sys.Poll, st
     }
     if kind == SERVER_TOTALS {
         if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        if comp_on(c) { return .Totals(read_compressed_block(mut c)?) }
         return .Totals(read_block(mut c)?)
     }
     if kind == SERVER_EXTREMES {
         if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        if comp_on(c) { return .Extremes(read_compressed_block(mut c)?) }
         return .Extremes(read_block(mut c)?)
     }
     if kind == SERVER_TABLE_COLUMNS {
@@ -348,7 +521,7 @@ priv fn read_packet(mut c: Conn) -> Packet needs { std.sys.Net, std.sys.Poll, st
     }
     if kind == SERVER_PART_UUIDS || kind == SERVER_READ_TASK_REQUEST {
         if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
-        let _ = read_block(mut c)?
+        if comp_on(c) { let _ = read_compressed_block(mut c)? } else { let _ = read_block(mut c)? }
         return .Ignored
     }
     if kind == SERVER_TABLES_STATUS_RESPONSE {
@@ -486,6 +659,12 @@ priv fn finish_connect(config: Config, move transport: Transport) -> Conn needs 
         timeout_ms: config.connect_timeout_ms,
         insert_block_rows: config.insert_block_rows,
         base_settings: config.settings.clone(),
+        compression: config.compression,
+        in_compressed: false,
+        raw_rx: std.bytes.Bytes.new(),
+        raw_pos: 0u64,
+        dec: std.bytes.Bytes.new(),
+        dec_pos: 0u64,
         closed: false,
         server: ServerInfo {},
         revision: CLIENT_REVISION,
@@ -581,15 +760,13 @@ priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [Q
         put_str(mut c.tx, "")
     }
     put_varint(mut c.tx, STAGE_COMPLETE)
-    put_varint(mut c.tx, COMPRESSION_DISABLED)
+    put_varint(mut c.tx, if comp_on(c) { 1u64 } else { 0u64 })
     put_str(mut c.tx, sql)
     if c.revision >= REV_PARAMETERS {
         write_param_entries(mut c, params)?
     }
     // Empty external-tables marker.
-    put_varint(mut c.tx, CLIENT_DATA)
-    if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
-    encode_empty_block(mut c.tx, c.revision)?
+    write_data_block(mut c, Block { columns: [] })?
     conn_flush(mut c)?
 }
 
@@ -775,17 +952,13 @@ priv fn insert_internal(mut c: Conn, sql: str, settings: [Setting], params: [Que
             })
         }
         let block: Block = Block { columns: cols }
-        put_varint(mut c.tx, CLIENT_DATA)
-        if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
-        encode_block(mut c.tx, c.revision, block)?
+        write_data_block(mut c, block)?
         conn_flush(mut c)?
         recv_profile_events(mut c)?
         start = end
     }
     // Empty block terminates the data stream.
-    put_varint(mut c.tx, CLIENT_DATA)
-    if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
-    encode_empty_block(mut c.tx, c.revision)?
+    write_data_block(mut c, Block { columns: [] })?
     conn_flush(mut c)?
     recv_profile_events(mut c)?
     recv_insert_end(mut c)?

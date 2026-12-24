@@ -1,0 +1,183 @@
+/// Fixed-width signed/unsigned big integers and decimal strings for Int128/256 and Decimal.
+namespace clickhouse
+
+priv fn bi_wrap_zero(width: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(width)
+    for _ in 0u64..width { out.push(0u8) }
+    out
+}
+
+priv fn bi_is_zero(b: [u8]) -> bool {
+    for i in 0u64..b.len() { if b[i] != 0u8 { return false } }
+    true
+}
+
+/// Replaces `b` with `b * 10 + digit`; returns false on overflow past `b.len()` bytes.
+priv fn bi_mul10_add(mut b: Vec<u8>, digit: u8) -> bool {
+    let carry: u64 = digit.to_u64()
+    for elem in mut b {
+        let cur: u64 = elem.to_u64() * 10u64 + carry
+        elem = (cur & 255u64).to_u8()
+        carry = cur >> 8u64
+    }
+    carry == 0u64
+}
+
+/// In-place two's complement negation.
+priv fn bi_negate_in_place(mut b: Vec<u8>) {
+    let carry: u32 = 1u32
+    for elem in mut b {
+        let v: u32 = (255u8 - elem).to_u32() + carry
+        elem = (v & 255u32).to_u8()
+        carry = v >> 8u32
+    }
+}
+
+/// True when the magnitude `b` fits in `width` signed bytes (<= 2^(8*width-1)).
+priv fn bi_mag_fits_signed(b: [u8]) -> bool {
+    let top: u64 = b.len() - 1u64
+    if (b[top] & 128u8) == 0u8 { return true }
+    if b[top] != 128u8 { return false }
+    for i in 0u64..top { if b[i] != 0u8 { return false } }
+    true
+}
+
+/// Parses an unsigned decimal digit string into a little-endian magnitude of `width` bytes.
+priv fn bi_parse_magnitude(text: str, width: u64) -> Vec<u8> fails { Error } {
+    if text.len() == 0u64 { fail Error.TypeMismatch("empty integer") }
+    let out: Vec<u8> = bi_wrap_zero(width)
+    for i in 0u64..text.len() {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { fail Error.TypeMismatch("invalid digit in integer '${text}'") }
+        if !bi_mul10_add(mut out, c - 48u8) {
+            fail Error.TypeMismatch("integer '${text}' overflows ${width * 8u64} bits")
+        }
+    }
+    out
+}
+
+/// Parses a signed or unsigned decimal integer into little-endian two's-complement bytes.
+priv fn bigint_parse(text: str, width: u64, signed: bool) -> Vec<u8> fails { Error } {
+    let s: str = text.trim()
+    if s.len() == 0u64 { fail Error.TypeMismatch("empty integer") }
+    let negative: bool = s.byte(0u64) == 45u8
+    let start: u64 = if negative || s.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if negative && !signed { fail Error.TypeMismatch("negative value for unsigned integer") }
+    if start >= s.len() { fail Error.TypeMismatch("empty integer") }
+    let mag: Vec<u8> = bi_parse_magnitude(s[start..s.len()], width)?
+    if signed {
+        if negative {
+            if !bi_mag_fits_signed(mag.view_of()) {
+                fail Error.TypeMismatch("integer '${text}' overflows signed ${width * 8u64} bits")
+            }
+            bi_negate_in_place(mut mag)
+        } else if (mag[width - 1u64] & 128u8) != 0u8 {
+            fail Error.TypeMismatch("integer '${text}' overflows signed ${width * 8u64} bits")
+        }
+    }
+    mag
+}
+
+/// Formats little-endian magnitude bytes as unsigned decimal digits (no leading zeros).
+priv fn bi_format_magnitude(bytes: [u8]) -> str {
+    let tmp: Vec<u8> = std.slice.to_vec(bytes)
+    let digits: Vec<u8> = Vec.with_capacity<u8>(bytes.len() * 3u64)
+    while !bi_is_zero(tmp.view_of()) {
+        let rem: u64 = 0u64
+        let i: u64 = tmp.len()
+        while i > 0u64 {
+            i -= 1u64
+            let cur: u64 = (rem << 8u64) | tmp[i].to_u64()
+            tmp[i] = (cur / 10u64).to_u8()
+            rem = cur % 10u64
+        }
+        digits.push((48u64 + rem).to_u8())
+    }
+    if digits.len() == 0u64 { return "0" }
+    let out: str = std.text.with_capacity(digits.len())
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_byte(mut out, digits[i] & 127u8)
+    }
+    out
+}
+
+/// Formats little-endian two's-complement bytes as a decimal integer string.
+priv fn bigint_format(bytes: [u8], signed: bool) -> str {
+    let negative: bool = signed && bytes.len() > 0u64 && (bytes[bytes.len() - 1u64] & 128u8) != 0u8
+    if !negative { return bi_format_magnitude(bytes) }
+    let mag: Vec<u8> = std.slice.to_vec(bytes)
+    bi_negate_in_place(mut mag)
+    let digits: str = bi_format_magnitude(mag.view_of())
+    "-${digits}"
+}
+
+/// Parses a decimal string (`-?digits(.digits)?`) into `width`-byte two's-complement unscaled
+/// bytes at `scale` fractional digits.
+priv fn decimal_parse(text: str, width: u64, scale: u8) -> Vec<u8> fails { Error } {
+    let s: str = text.trim()
+    if s.len() == 0u64 { fail Error.TypeMismatch("empty decimal") }
+    let negative: bool = s.byte(0u64) == 45u8
+    let start: u64 = if negative || s.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if start >= s.len() { fail Error.TypeMismatch("empty decimal") }
+    let dot: u64 = std.text.find_byte_in(s, start, s.len(), 46u8)
+    let int_part: str = if dot < s.len() { s[start..dot] } else { s[start..s.len()] }
+    let frac_part: str = if dot < s.len() { s[(dot + 1u64)..s.len()] } else { "" }
+    if int_part.len() == 0u64 && frac_part.len() == 0u64 {
+        fail Error.TypeMismatch("invalid decimal '${text}'")
+    }
+    let frac_len: u64 = frac_part.len()
+    let sc: u64 = scale.to_u64()
+    if frac_len > sc {
+        fail Error.TypeMismatch("decimal '${text}' has more than ${sc} fractional digits")
+    }
+    let digits: str = ""
+    for i in 0u64..int_part.len() {
+        let c: u8 = int_part.byte(i)
+        if c < 48u8 || c > 57u8 { fail Error.TypeMismatch("invalid decimal '${text}'") }
+        std.text.push_byte(mut digits, c)
+    }
+    for i in 0u64..frac_part.len() {
+        let c: u8 = frac_part.byte(i)
+        if c < 48u8 || c > 57u8 { fail Error.TypeMismatch("invalid decimal '${text}'") }
+        std.text.push_byte(mut digits, c)
+    }
+    for _ in frac_len..sc { std.text.push_byte(mut digits, 48u8) }
+    if digits.len() == 0u64 { std.text.push_byte(mut digits, 48u8) }
+    let mag: Vec<u8> = bi_parse_magnitude(digits, width)?
+    if negative {
+        if !bi_mag_fits_signed(mag.view_of()) {
+            fail Error.TypeMismatch("decimal '${text}' overflows Decimal(${width * 8u64})")
+        }
+        bi_negate_in_place(mut mag)
+    } else if (mag[width - 1u64] & 128u8) != 0u8 {
+        fail Error.TypeMismatch("decimal '${text}' overflows Decimal(${width * 8u64})")
+    }
+    mag
+}
+
+/// Formats unscaled two's-complement bytes as a decimal string with exactly `scale` digits.
+priv fn decimal_format(bytes: [u8], scale: u8) -> str {
+    let negative: bool = bytes.len() > 0u64 && (bytes[bytes.len() - 1u64] & 128u8) != 0u8
+    let mag: Vec<u8> = std.slice.to_vec(bytes)
+    if negative { bi_negate_in_place(mut mag) }
+    let digits: str = bi_format_magnitude(mag.view_of())
+    let sc: u64 = scale.to_u64()
+    let body: str = ""
+    if negative && digits != "0" { std.text.push(mut body, "-") }
+    if sc == 0u64 {
+        std.text.push(mut body, digits)
+        return body
+    }
+    let padded: str = ""
+    if digits.len() < sc + 1u64 {
+        for _ in 0u64..(sc + 1u64 - digits.len()) { std.text.push(mut padded, "0") }
+    }
+    std.text.push(mut padded, digits)
+    let cut: u64 = padded.len() - sc
+    std.text.push(mut body, padded[0u64..cut])
+    std.text.push(mut body, ".")
+    std.text.push(mut body, padded[cut..padded.len()])
+    body
+}

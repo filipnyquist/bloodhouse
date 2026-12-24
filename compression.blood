@@ -1,0 +1,80 @@
+/// ClickHouse native block compression: CityHash128-checked LZ4 and ZSTD frames.
+namespace clickhouse
+
+priv const FRAME_METHOD_LZ4: u8 = 0x82u8
+priv const FRAME_METHOD_ZSTD: u8 = 0x90u8
+/// Uncompressed bytes per outgoing compressed frame (ClickHouse's default block size).
+priv const COMPRESS_CHUNK_BYTES: u64 = 1_048_576u64
+/// Hard caps for incoming compressed frames.
+priv const MAX_COMPRESSED_FRAME: u64 = 67_108_864u64
+priv const MAX_UNCOMPRESSED_FRAME: u64 = 268_435_456u64
+
+priv fn frame_method_byte(comp: Compression) -> u8 fails { Error } {
+    if comp is Compression.Lz4 { FRAME_METHOD_LZ4 }
+    else if comp is Compression.Zstd { FRAME_METHOD_ZSTD }
+    else { fail Error.Compression("compression disabled") }
+}
+
+priv fn compress_payload(data: [u8], comp: Compression) -> Vec<u8> fails { Error } {
+    if comp is Compression.Lz4 {
+        let out: Vec<u8> = try { lz4.compress_block(data)? } catch {
+            e => fail Error.Compression("LZ4 compression failed: ${std.text.show(e)}"),
+        }
+        return out
+    }
+    if comp is Compression.Zstd {
+        return std.compress.zstd.compress(data)
+    }
+    fail Error.Compression("unsupported compression method")
+}
+
+/// Decompresses a compressed-frame payload according to its method byte.
+priv fn decompress_payload(method: u8, payload: [u8], raw_size: u64) -> Vec<u8> fails { Error } {
+    if method == FRAME_METHOD_LZ4 {
+        let out: Vec<u8> = try { lz4.decompress_block(payload, raw_size)? } catch {
+            e => fail Error.Compression("LZ4 decompression failed: ${std.text.show(e)}"),
+        }
+        return out
+    }
+    if method == FRAME_METHOD_ZSTD {
+        let out: Vec<u8> = try { std.compress.zstd.decompress(payload, raw_size)? } catch {
+            e => fail Error.Compression("ZSTD decompression failed: ${std.text.show(e)}"),
+        }
+        return out
+    }
+    fail Error.Compression("unknown compression method byte ${method.to_u64()}")
+}
+
+/// Appends `data` as one or more ClickHouse compressed frames to `out`.
+/// Each frame is `CityHash128(low64 LE, high64 LE) || method || size_with_header || raw_size || payload`.
+priv fn encode_compressed_frames(mut out: std.bytes.Bytes, data: [u8], comp: Compression) fails { Error } {
+    let at: u64 = 0u64
+    let total: u64 = data.len()
+    while at < total {
+        let end: u64 = std.num.min<u64>(at + COMPRESS_CHUNK_BYTES, total)
+        let chunk: [u8] = data[at..end]
+        let payload: Vec<u8> = compress_payload(chunk, comp)?
+        let method: u8 = frame_method_byte(comp)?
+        let size_with_header: u64 = 9u64 + payload.len()
+        if size_with_header > 4_294_967_295u64 {
+            fail Error.Compression("compressed frame is too large")
+        }
+        let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size_with_header)
+        frame.push_byte(method)
+        frame.push_u32_le(size_with_header.to_u32())
+        frame.push_u32_le(chunk.len().to_u32())
+        frame.push_bytes(payload.view_of())
+        let hash: (u64, u64) = city_hash128(frame.view_of())
+        out.push_u64_le(hash.0)
+        out.push_u64_le(hash.1)
+        out.push_bytes(frame.view_of())
+        at = end
+    }
+}
+
+/// Encodes `block` and appends it as ClickHouse compressed frames to `out`.
+priv fn encode_compressed_block(mut out: std.bytes.Bytes, rev: u64, block: Block, comp: Compression) fails { Error } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    encode_block(mut raw, rev, block)?
+    encode_compressed_frames(mut out, raw.view_of(), comp)?
+}

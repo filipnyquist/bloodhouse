@@ -1,0 +1,206 @@
+/// CityHash 1.0.2 (128-bit) for ClickHouse compressed-block checksums.
+namespace clickhouse
+
+priv const CH_K0: u64 = 0xc3a5c85c97cb3127u64
+priv const CH_K1: u64 = 0xb492b66fbe98f273u64
+priv const CH_K2: u64 = 0x9ae16a3b2f90404fu64
+priv const CH_K3: u64 = 0xc949d7c7509e6557u64
+priv const CH_KMUL: u64 = 0x9ddfea08eb382d69u64
+
+@overflow(wrap)
+priv fn ch_rotate(val: u64, shift: u8) -> u64 {
+    if shift == 0u8 { val } else { (val >> shift) | (val << (64u8 - shift)) }
+}
+
+@overflow(wrap)
+priv fn ch_shift_mix(val: u64) -> u64 {
+    val ^ (val >> 47u8)
+}
+
+@overflow(wrap)
+priv fn ch_hash128to64(low: u64, high: u64) -> u64 {
+    let a: u64 = (low ^ high) * CH_KMUL
+    a ^= a >> 47u8
+    let b: u64 = (high ^ a) * CH_KMUL
+    b ^= b >> 47u8
+    b * CH_KMUL
+}
+
+priv fn ch_hash_len16(u: u64, v: u64) -> u64 {
+    ch_hash128to64(u, v)
+}
+
+priv fn ch_fetch64(data: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(data, off)
+}
+
+priv fn ch_fetch32(data: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(data, off)
+}
+
+@overflow(wrap)
+priv fn ch_hash_len0to16(data: [u8], off: u64, len: u64) -> u64 {
+    if len > 8u64 {
+        let a: u64 = ch_fetch64(data, off)
+        let b: u64 = ch_fetch64(data, off + len - 8u64)
+        ch_hash_len16(a, ch_rotate(b + len, len.to_u8())) ^ b
+    } else if len >= 4u64 {
+        let a: u32 = ch_fetch32(data, off)
+        let a_shift: u32 = a << 3u32
+        ch_hash_len16(len + a_shift.to_u64(), ch_fetch32(data, off + len - 4u64).to_u64())
+    } else if len > 0u64 {
+        let a: u8 = data[off]
+        let b: u8 = data[off + (len >> 1u64)]
+        let c: u8 = data[off + len - 1u64]
+        let y: u32 = a.to_u32() + (b.to_u32() << 8u32)
+        let z: u32 = len.to_u32() + (c.to_u32() << 2u32)
+        ch_shift_mix(y.to_u64() * CH_K2 ^ z.to_u64() * CH_K3) * CH_K2
+    } else {
+        CH_K2
+    }
+}
+
+@overflow(wrap)
+priv fn ch_weak32(w: u64, x: u64, y: u64, z: u64, a0: u64, b0: u64) -> (u64, u64) {
+    let a: u64 = a0 + w
+    let b: u64 = ch_rotate(b0 + a + z, 21u8)
+    let c: u64 = a
+    let a1: u64 = a + x + y
+    let b1: u64 = b + ch_rotate(a1, 44u8)
+    (a1 + z, b1 + c)
+}
+
+priv fn ch_weak32_at(data: [u8], off: u64, a: u64, b: u64) -> (u64, u64) {
+    ch_weak32(
+        ch_fetch64(data, off),
+        ch_fetch64(data, off + 8u64),
+        ch_fetch64(data, off + 16u64),
+        ch_fetch64(data, off + 24u64),
+        a,
+        b,
+    )
+}
+
+@overflow(wrap)
+priv fn ch_city_murmur(data: [u8], off: u64, len: u64, seed_low: u64, seed_high: u64) -> (u64, u64) {
+    let a: u64 = seed_low
+    let b: u64 = seed_high
+    let c: u64 = 0u64
+    let d: u64 = 0u64
+    let l: i64 = len.to_i64() - 16i64
+    if l <= 0i64 {
+        a = ch_shift_mix(a * CH_K1) * CH_K1
+        c = b * CH_K1 + ch_hash_len0to16(data, off, len)
+        let fe: u64 = if len >= 8u64 { ch_fetch64(data, off) } else { c }
+        d = ch_shift_mix(a + fe)
+    } else {
+        c = ch_hash_len16(ch_fetch64(data, off + len - 8u64) + CH_K1, a)
+        d = ch_hash_len16(b + len, c + ch_fetch64(data, off + len - 16u64))
+        a += d
+        let cur: u64 = off
+        let rem: i64 = l
+        while rem > 0i64 {
+            a ^= ch_shift_mix(ch_fetch64(data, cur) * CH_K1) * CH_K1
+            a *= CH_K1
+            b ^= a
+            c ^= ch_shift_mix(ch_fetch64(data, cur + 8u64) * CH_K1) * CH_K1
+            c *= CH_K1
+            d ^= c
+            cur += 16u64
+            rem -= 16i64
+        }
+    }
+    let aa: u64 = ch_hash_len16(a, c)
+    let bb: u64 = ch_hash_len16(d, b)
+    (aa ^ bb, ch_hash_len16(bb, aa))
+}
+
+@overflow(wrap)
+priv fn ch_city128_with_seed(data: [u8], off: u64, len_in: u64, seed_low: u64, seed_high: u64) -> (u64, u64) {
+    if len_in < 128u64 {
+        return ch_city_murmur(data, off, len_in, seed_low, seed_high)
+    }
+    let orig_len: u64 = len_in
+    let end_off: u64 = off + orig_len
+    let x: u64 = seed_low
+    let y: u64 = seed_high
+    let z: u64 = len_in * CH_K1
+    let v1: u64 = ch_rotate(y ^ CH_K1, 49u8) * CH_K1 + ch_fetch64(data, off)
+    let v2: u64 = ch_rotate(v1, 42u8) * CH_K1 + ch_fetch64(data, off + 8u64)
+    let w1: u64 = ch_rotate(y + z, 35u8) * CH_K1 + x
+    let w2: u64 = ch_rotate(x + ch_fetch64(data, off + 88u64), 53u8) * CH_K1
+    let s_off: u64 = off
+    let rem: u64 = len_in
+    while true {
+        // First 64 bytes of the block.
+        x = ch_rotate(x + y + v1 + ch_fetch64(data, s_off + 16u64), 37u8) * CH_K1
+        y = ch_rotate(y + v2 + ch_fetch64(data, s_off + 48u64), 42u8) * CH_K1
+        x ^= w2
+        y ^= v1
+        z = ch_rotate(z ^ w1, 33u8)
+        let vp1: (u64, u64) = ch_weak32_at(data, s_off, v2 * CH_K1, x + w1)
+        v1 = vp1.0
+        v2 = vp1.1
+        let wp1: (u64, u64) = ch_weak32_at(data, s_off + 32u64, z + w2, y)
+        w1 = wp1.0
+        w2 = wp1.1
+        let tmp1: u64 = z
+        z = x
+        x = tmp1
+        s_off += 64u64
+        // Second 64 bytes of the block.
+        x = ch_rotate(x + y + v1 + ch_fetch64(data, s_off + 16u64), 37u8) * CH_K1
+        y = ch_rotate(y + v2 + ch_fetch64(data, s_off + 48u64), 42u8) * CH_K1
+        x ^= w2
+        y ^= v1
+        z = ch_rotate(z ^ w1, 33u8)
+        let vp2: (u64, u64) = ch_weak32_at(data, s_off, v2 * CH_K1, x + w1)
+        v1 = vp2.0
+        v2 = vp2.1
+        let wp2: (u64, u64) = ch_weak32_at(data, s_off + 32u64, z + w2, y)
+        w1 = wp2.0
+        w2 = wp2.1
+        let tmp2: u64 = z
+        z = x
+        x = tmp2
+        s_off += 64u64
+        rem -= 128u64
+        if rem < 128u64 { break }
+    }
+    y += ch_rotate(w1, 37u8) * CH_K0 + z
+    x += ch_rotate(v1 + z, 49u8) * CH_K0
+    // Hash up to 4 chunks of 32 bytes from the end of the input.
+    let tail_done: u64 = 0u64
+    while tail_done < rem {
+        tail_done += 32u64
+        y = ch_rotate(y - x, 42u8) * CH_K0 + v2
+        w1 += ch_fetch64(data, end_off - tail_done + 16u64)
+        x = ch_rotate(x, 49u8) * CH_K0 + w1
+        w1 += v1
+        let vp3: (u64, u64) = ch_weak32_at(data, end_off - tail_done, v1, v2)
+        v1 = vp3.0
+        v2 = vp3.1
+    }
+    let xf: u64 = ch_hash_len16(x, v1)
+    let yf: u64 = ch_hash_len16(y, w1)
+    let low: u64 = ch_hash_len16(xf + v2, w2) + yf
+    let high: u64 = ch_hash_len16(xf + w2, yf + v2)
+    (low, high)
+}
+
+/// Computes CityHash 1.0.2 128-bit hash of `data`, returning `(low64, high64)`.
+@overflow(wrap)
+pub fn city_hash128(data: [u8]) -> (u64, u64) {
+    let len: u64 = data.len()
+    if len >= 16u64 {
+        let sl: u64 = ch_fetch64(data, 0u64) ^ CH_K3
+        let sh: u64 = ch_fetch64(data, 8u64)
+        return ch_city128_with_seed(data, 16u64, len - 16u64, sl, sh)
+    }
+    if len >= 8u64 {
+        let sl: u64 = ch_fetch64(data, 0u64) ^ (len * CH_K0)
+        let sh: u64 = ch_fetch64(data, len - 8u64) ^ CH_K1
+        return ch_city128_with_seed(data, 0u64, 0u64, sl, sh)
+    }
+    ch_city128_with_seed(data, 0u64, len, CH_K0, CH_K1)
+}

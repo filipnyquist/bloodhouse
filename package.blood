@@ -4,10 +4,11 @@
 /// `pkg/tls.io`). Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
 Package {
     name: "clickhouse"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [
+        Dep { name: "lz4", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]

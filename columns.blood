@@ -125,6 +125,42 @@ priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs {
         .Int64 => {
             for _ in 0u64..n { let v = read_i64(mut c)?; out.push(Value.Int(v)) }
         }
+        .Int128 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 16u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), true)))
+            }
+        }
+        .UInt128 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 16u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), false)))
+            }
+        }
+        .Int256 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 32u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), true)))
+            }
+        }
+        .UInt256 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 32u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), false)))
+            }
+        }
+        .Decimal { width, scale } => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, width.to_u64())?
+                out.push(Value.Decimal(decimal_format(bytes.view_of(), scale)))
+            }
+        }
+        .Nothing => {
+            for _ in 0u64..n {
+                let _ = read_u8(mut c)?
+                out.push(Value.Null)
+            }
+        }
         .Float32 => {
             for _ in 0u64..n { let v = read_f32(mut c)?; out.push(Value.Float(v.to_f64())) }
         }
@@ -337,10 +373,6 @@ priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block) fails { Error
     }
 }
 
-/// Writes an empty block (0 columns, 0 rows) used to end external tables and INSERT data.
-priv fn encode_empty_block(mut out: std.bytes.Bytes, rev: u64) fails { Error } {
-    encode_block(mut out, rev, Block { columns: [] })?
-}
 
 priv fn want_u64(v: Value, ctx: str) -> u64 fails { Error } {
     match v {
@@ -402,6 +434,15 @@ priv fn default_value(spec: TypeSpec) -> Value {
         .Int16 => Value.Int(0i64),
         .Int32 => Value.Int(0i64),
         .Int64 => Value.Int(0i64),
+        .Int128 => Value.BigInt("0"),
+        .UInt128 => Value.BigInt("0"),
+        .Int256 => Value.BigInt("0"),
+        .UInt256 => Value.BigInt("0"),
+        .Decimal { width, scale } => {
+            let z: Vec<u8> = bi_wrap_zero(width.to_u64())
+            Value.Decimal(decimal_format(z.view_of(), scale))
+        }
+        .Nothing => Value.Null,
         .Float32 => Value.Float(0.0f64),
         .Float64 => Value.Float(0.0f64),
         .Bool => Value.Bool(false),
@@ -486,6 +527,34 @@ priv fn pow10(scale: u8) -> i64 {
     r
 }
 
+priv fn encode_bigint_values(mut out: std.bytes.Bytes, vals: [Value], width: u64, signed: bool) fails { Error } {
+    for i in 0u64..vals.len() {
+        let text: str = match vals[i].clone() {
+            .BigInt(s) => s,
+            .Str(s) => s,
+            .Int(x) => std.text.show<i64>(x),
+            .UInt(x) => std.text.show<u64>(x),
+            _ => fail Error.TypeMismatch("expected BigInt or decimal string for integer column"),
+        }
+        let bytes: Vec<u8> = bigint_parse(text, width, signed)?
+        out.push_bytes(bytes.view_of())
+    }
+}
+
+priv fn encode_decimal_values(mut out: std.bytes.Bytes, vals: [Value], width: u64, scale: u8) fails { Error } {
+    for i in 0u64..vals.len() {
+        let text: str = match vals[i].clone() {
+            .Decimal(s) => s,
+            .Str(s) => s,
+            .Int(x) => std.text.show<i64>(x),
+            .UInt(x) => std.text.show<u64>(x),
+            _ => fail Error.TypeMismatch("expected Decimal or decimal string for Decimal column"),
+        }
+        let bytes: Vec<u8> = decimal_parse(text, width, scale)?
+        out.push_bytes(bytes.view_of())
+    }
+}
+
 /// Encodes `vals` (one [[Value]] per row) for `spec` into `out`.
 priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) fails { Error } {
     match spec {
@@ -537,6 +606,14 @@ priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) f
         .Int64 => {
             for i in 0u64..vals.len() { put_i64(mut out, want_i64(vals[i].clone(), "Int64")?) }
         }
+        .Int128 => encode_bigint_values(mut out, vals, 16u64, true)?,
+        .UInt128 => encode_bigint_values(mut out, vals, 16u64, false)?,
+        .Int256 => encode_bigint_values(mut out, vals, 32u64, true)?,
+        .UInt256 => encode_bigint_values(mut out, vals, 32u64, false)?,
+        .Decimal { width, scale } => encode_decimal_values(mut out, vals, width.to_u64(), scale)?,
+        .Nothing => {
+            for _ in 0u64..vals.len() { put_u8(mut out, 0u8) }
+        },
         .Float32 => {
             for i in 0u64..vals.len() { put_f32(mut out, want_f64(vals[i].clone(), "Float32")?.to_f32()) }
         }
@@ -794,6 +871,8 @@ priv fn values_equal(a: Value, b: Value) -> bool {
             },
             _ => false,
         },
+        .Decimal(x) => match b { .Decimal(y) => x == y, _ => false },
+        .BigInt(x) => match b { .BigInt(y) => x == y, _ => false },
     }
 }
 

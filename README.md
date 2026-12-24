@@ -1,0 +1,281 @@
+# bloodhouse
+
+ClickHouse native protocol client for [Blood](https://github.com/anomalyco/blood) (`namespace clickhouse`).
+
+> [!WARNING]
+> **Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use them in
+> production.** TLS 1.3 (`clickhouses://`, `Config.secure = true`) uses `pkg/tls` and `pkg/tls.io`
+> and always verifies the server certificate chain and host name against a `tls.TrustStore`.
+> APIs will change.
+
+ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`, `tls`, and
+`tls.io`. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
+
+## Features
+
+- Native protocol handshake, authentication (plain password over TCP or TLS), `Ping`, `Cancel`,
+  queries, and `INSERT` data blocks.
+- Plain TCP (`clickhouse://`, default port `9000`) or TLS 1.3 from the first byte
+  (`clickhouses://`, default port `9440`), using system trust roots or an explicit
+  `tls.TrustStore`.
+- Server-side query parameters for `{name:Type}` placeholders (`Conn.query_params`), quoted and
+  escaped as ClickHouse expects, including arrays, dates, UUIDs, and `Nullable` values.
+- Columnar block decoding into [[Value]] values with column metadata, accumulated `Progress`,
+  and `ProfileInfo`. `INSERT` sends chunked blocks sized by `Config.insert_block_rows`, with
+  prepared `Data` packets and sample-block type validation.
+- Server exceptions decoded into [[ServerError]] with ClickHouse error code, name, message,
+  stack trace, and nested exceptions.
+- No compression: both directions use uncompressed native blocks (`compression = 0`).
+
+## Quick start
+
+Add the package to a Blood project:
+
+```sh
+blood pkg add github:filipnyquist/bloodhouse@v0.1.0
+```
+
+Paste the printed lines into `package.blood`, or write them by hand:
+
+```blood
+Package {
+    name: "demo"
+    deps: [
+        Dep {
+            name: "clickhouse"
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.1.0" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    grants: [
+        Grant { via: ["clickhouse", "tls"], caps: [.Fs] }
+        Grant { via: ["clickhouse", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Then run `blood pkg lock`.
+
+```blood
+namespace demo
+
+pub fn latest(conn: clickhouse.Conn) -> Vec<Vec<clickhouse.Value>> fails { clickhouse.Error } {
+    let res: clickhouse.QueryResult = conn.query(
+        "SELECT id, name, score FROM users ORDER BY id LIMIT 10",
+    )?
+    res.rows()
+}
+
+pub fn main() fails { clickhouse.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let cfg: clickhouse.Config = clickhouse.Config.from_url(
+            "clickhouse://blood:blood@127.0.0.1:9000/default",
+        )?
+        let conn: clickhouse.Conn = clickhouse.connect(cfg)?
+        defer conn.close()
+        conn.ping()?
+        let rows: Vec<Vec<clickhouse.Value>> = latest(conn)?
+        std.sys.Stdio.eprintln("rows: ${rows.len()}")
+    }
+}
+```
+
+## Configuration
+
+```blood
+let cfg = clickhouse.Config {
+    host: "localhost"
+    port: 0u16                  // 0 = 9000 plain / 9440 secure
+    user: "default"
+    password: ""
+    database: "default"
+    secure: false
+    connect_timeout_ms: 10_000u64
+    send_receive_timeout_ms: 0u64   // 0 = unlimited; set max_execution_time server-side
+    insert_block_rows: 8192u64
+    settings: [clickhouse.Setting { name: "max_threads", value: "4" }]
+}
+```
+
+`Config.from_url` accepts:
+
+- `clickhouse://[user[:password]@]host[:port][/database][?query]`
+- `clickhouses://...` (TLS; default port `9440`)
+- Query parameters: `connect_timeout` (ms), `send_receive_timeout` (ms), `secure=true|false`.
+
+`Config.show` redacts `password` as `"<REDACTED>"`.
+
+### TLS
+
+`clickhouse.connect(cfg)` loads system roots via `tls.TrustStore.system()` when
+`cfg.secure == true`. For a private CA or test certificate, pass roots explicitly:
+
+```blood
+let pem: Vec<u8> = std.sys.Fs.read("/etc/ssl/cert.pem")?
+let roots: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of())?
+let conn = clickhouse.connect_with_roots(cfg, move roots)?
+```
+
+The host name in `Config.host` is verified against the certificate (DNS or IP SAN). An empty
+trust store is rejected fail-closed. Configure ClickHouse with `<tcp_port_secure>9440` and an
+`openSSL/server` certificate/key in `config.d`.
+
+## Queries
+
+### Buffered query
+
+`Conn.query(sql)` returns a [[QueryResult]]:
+
+- `columns: Vec<ColumnInfo>` — names and ClickHouse type strings from the header block.
+- `blocks: Vec<Block>` — decoded data blocks; `Block.columns` holds `Column { name, type_name,
+  data: Vec<Value> }` per column.
+- `progress: Progress` — accumulated `rows`, `bytes`, `total_rows`, `written_rows`,
+  `written_bytes`.
+- `profile: ProfileInfo` — `rows`, `blocks`, `bytes`, limit fields.
+
+Helpers: `QueryResult.rows_len()`, `QueryResult.rows()` (row-major `Vec<Vec<Value>>`),
+`QueryResult.column_index(name)`, `Block.rows_len()`, `Block.row(i)`,
+`Block.column_index(name)`.
+
+`Conn.query_with_settings(sql, settings)` adds per-query settings (they override `Config.settings`
+entries with the same name).
+
+### Server-side parameters
+
+Write `{name:Type}` in the SQL and bind [[QueryParam]] values; they are sent in the parameters
+section of the `Query` packet and never pasted into the SQL text:
+
+```blood
+let res = conn.query_params(
+    "SELECT * FROM users WHERE id = {id:UInt64} AND name = {name:String} AND tags = {tags:Array(String)}",
+    [
+        clickhouse.QueryParam { name: "id", value: clickhouse.Value.UInt(42) },
+        clickhouse.QueryParam { name: "name", value: clickhouse.Value.Str("ada") },
+        clickhouse.QueryParam { name: "tags", value: clickhouse.Value.Array([clickhouse.Value.Str("a"), clickhouse.Value.Str("b")]) },
+    ],
+)?
+```
+
+`Conn.query_params_with_settings(sql, settings, params)` combines both. Supported parameter
+values: `Null`, `UInt`, `Int`, `Float`, `Bool`, `Str`, `Bytes`, `Date`, `DateTime`,
+`DateTime64` (raw ticks), `Uuid`, `Array`, `Tuple`. `DateTime` parameters format as UTC
+`YYYY-MM-DD HH:MM:SS`.
+
+### Statements
+
+`Conn.execute(sql)` runs a statement through the same result loop and returns its
+`QueryResult` (useful for `CREATE`, `DROP`, `TRUNCATE`, `ALTER`, or `INSERT ... SELECT`).
+`Conn.ping()` checks liveness; `Conn.cancel()` sends a protocol `Cancel` packet for an in-flight
+query.
+
+## Inserts
+
+`Conn.insert_rows(sql, rows)` sends rows using the native block protocol. The server's sample
+block supplies column names and types; each row is a `Vec<Value>` in the `INSERT` column order.
+Rows are encoded into blocks of `Config.insert_block_rows` and sent as `Data` packets, followed
+by the terminating empty block. Returns the number of inserted rows.
+
+```blood
+let rows: Vec<Vec<clickhouse.Value>> = [
+    [Value.UInt(1), Value.Str("alpha"), Value.Float(1.5), Value.DateTime(1_700_000_000)],
+    [Value.UInt(2), Value.Str("beta"), Value.Float(2.25), Value.DateTime(1_700_000_060)],
+]
+let n: u64 = conn.insert_rows(
+    "INSERT INTO events (id, name, score, ts) VALUES",
+    rows,
+)?
+```
+
+`Conn.insert_rows_params(sql, params, rows)` supports `{name:Type}` parameters in the `INSERT`
+query text (for example a target table name or expression). With protocol revision `>= 54456`,
+the client drains the server's `ProfileEvents` packet after each block.
+
+## Values and supported types
+
+| ClickHouse type(s) | Decoded `Value` | Encoding accepts |
+|---|---|---|
+| `UInt8`/`16`/`32`/`64` | `UInt(u64)` | `UInt`, `Int` (non-negative), `Bool` |
+| `Int8`/`16`/`32`/`64` | `Int(i64)` | `Int`, `UInt` (in range), `Bool` |
+| `Float32`/`Float64` | `Float(f64)` | `Float`, `UInt`, `Int` |
+| `Bool` | `Bool(bool)` | `Bool`, `UInt`, `Int` |
+| `String` | `Str(str)` if valid UTF-8, else `Bytes(Vec<u8>)` | `Str`, `Bytes` |
+| `FixedString(N)` | `Bytes(Vec<u8>)` (raw N bytes, padding kept) | `Str`, `Bytes` (zero-padded) |
+| `Date`, `Date32` | `Date(i32)` days since 1970-01-01 | `Date`, `UInt`, `Int` |
+| `DateTime` | `DateTime(i64)` unix seconds | `DateTime`, `Int`, `UInt` |
+| `DateTime64(S)` | `DateTime64(i64)` raw ticks | `DateTime64`, `DateTime` (scaled), `Int` |
+| `UUID` | `Uuid([u8; 16])` big-endian bytes | `Uuid`, `Str` |
+| `Enum8`, `Enum16` | `Str(name)` | `Str(name)`, `Int`, `UInt` |
+| `IPv4` | `Str("a.b.c.d")` | `Str`, `UInt`, `Int` |
+| `IPv6` | `Bytes(Vec<u8>)` (16 bytes) | `Str`, `Bytes` |
+| `Nullable(T)` | `Null` or inner value | `Null` or inner value |
+| `Array(T)` | `Array(Vec<Value>)` | `Array` |
+| `Tuple(T1, T2, ...)` | `Tuple(Vec<Value>)` | `Tuple` |
+| `Map(K, V)` | `Map(Vec<(Value, Value)>)` | `Map` |
+| `LowCardinality(T)` | inner value type | inner value type (dictionary-encoded) |
+| `LowCardinality(Nullable(T))` | `Null` or inner value | `Null` or inner value |
+| `SimpleAggregateFunction(f, T)` | inner `T` | inner `T` |
+
+`Value` implements `std.Show` and `std.Eq` (bitwise float equality, deep structural equality).
+Type strings are parsed by `parse_type_name` into [[TypeSpec]]; unsupported types fail with
+`Error.UnsupportedType(type_name)` rather than silently mis-decoding.
+
+Not yet supported: `Decimal32/64/128`, `Int128/256`/`UInt128/256`, `JSON`/`Object('json')`,
+`Dynamic`, `Variant`, `AggregateFunction`, `Nested`, `Nothing`, `Interval*`, custom/sparse
+serialization, and protocol compression (`LZ4`/`ZSTD`).
+
+## Errors
+
+`Error` variants: `Config`, `Io`, `Tls`, `Protocol`, `Server(ServerError)`, `Closed`,
+`Timeout`, `UnsupportedType`, `TypeMismatch`, `Unsupported`.
+
+`ServerError` carries `code: i32`, `name`, `message`, `stack_trace`, and `nested`.
+`ServerError.is_auth()` and `ServerError.is_timeout()` are convenience checks. A server
+`Exception` packet is drained to `EndOfStream` before returning `Error.Server`, keeping the
+connection usable when the server does not close it.
+
+## Concurrency
+
+`Conn` is linear and owns one socket; use one connection per task or guard it with a mutex/pool.
+`Conn.close()` consumes the connection and closes the transport. No connection pool is bundled
+yet.
+
+## Tests
+
+```sh
+blood check
+blood lint
+blood test
+```
+
+Unit tests (URL parsing, varints, type parsing, UUID, parameter formatting) need no server.
+Live tests run when `CLICKHOUSE_TEST_URL` is set; the TLS test additionally needs
+`CLICKHOUSE_TEST_TLS_URL` and `CLICKHOUSE_TEST_CA`:
+
+```sh
+# Plain server on 127.0.0.1:19000 (user/password blood/blood)
+CLICKHOUSE_TEST_URL='clickhouse://blood:blood@127.0.0.1:19000/default' \
+blood test
+
+# TLS server on localhost:19440 with a self-signed CA
+CLICKHOUSE_TEST_URL='clickhouse://blood:blood@127.0.0.1:19000/default' \
+CLICKHOUSE_TEST_TLS_URL='clickhouses://blood:blood@localhost:19440/default' \
+CLICKHOUSE_TEST_CA=/path/to/ca.crt \
+blood test
+```
+
+The live tests create `blood_ch_types`, exercise every supported type through `INSERT` and
+`SELECT`, check query parameters, and run TLS handshake/query/ping.
+
+## Performance
+
+Measured against ClickHouse 26.12 in Docker on a shared 28-core Linux host, `ENGINE = Memory`
+table `(id UInt64, name String, score Float64, ts DateTime)`:
+
+| Operation | Result |
+|---|---|
+| `INSERT` 200,000 rows in 4 columns (25 blocks of 8,192) | 113 ms — ~1.76M rows/s |
+| `SELECT` 200,000 rows × 4 columns (decode all blocks, `ORDER BY id`) | 348 ms — ~573k rows/s |
+
+These are single connection, uncompressed protocol numbers; the client decodes every cell into
+an owned `Value`, so string/collection columns allocate per value. Results are buffered in
+`QueryResult.blocks`, so bound large scans with `LIMIT`/filters or query columns you need.

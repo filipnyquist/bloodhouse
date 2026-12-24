@@ -1,0 +1,246 @@
+/// Connection configuration and ClickHouse URI (`clickhouse://` / `clickhouses://`) parsing.
+namespace clickhouse
+
+/// Default plain-text native protocol port.
+pub const DEFAULT_PORT: u16 = 9000u16
+/// Default TLS native protocol port.
+pub const DEFAULT_SECURE_PORT: u16 = 9440u16
+
+/// One ClickHouse query setting sent with every `Query` packet.
+@derive(Eq, Show)
+pub struct Setting {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parameters controlling a ClickHouse client connection.
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+pub struct Config {
+    pub host: str,
+    /// `0` selects [[DEFAULT_PORT]] over plain TCP or [[DEFAULT_SECURE_PORT]] with `secure`.
+    pub port: u16 = 0u16,
+    pub user: str = "default",
+    pub password: str = "",
+    pub database: str = "default",
+    /// Speak TLS 1.3 from the first byte (`pkg/tls/io`, certificate chain and host verified).
+    pub secure: bool = false,
+    pub connect_timeout_ms: u64 = 10_000u64,
+    /// Per-operation timeout for reads and writes (`0` = unlimited; use `max_execution_time`
+    /// settings for server-side limits).
+    pub send_receive_timeout_ms: u64 = 0u64,
+    /// Rows encoded into each `Data` block during `INSERT`.
+    pub insert_block_rows: u64 = 8192u64,
+    /// Session settings applied to every query; per-query settings override these.
+    pub settings: Vec<Setting> = [],
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", user: \"")
+        s.push(x.user)
+        s.push("\", password: \"<REDACTED>\", database: \"")
+        s.push(x.database)
+        s.push("\", secure: ")
+        if x.secure { s.push("true") } else { s.push("false") }
+        s.push(", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(", send_receive_timeout_ms: ")
+        s.push_u64(x.send_receive_timeout_ms)
+        s.push(", insert_block_rows: ")
+        s.push_u64(x.insert_block_rows)
+        s.push(", settings: ")
+        std.Show.show(x.settings, mut s)
+        s.push(" }")
+    }
+}
+
+/// The TCP port to dial: `config.port`, or the default for its `secure` mode.
+pub fn Config.effective_port(c: Config) -> u16 {
+    if c.port != 0u16 {
+        c.port
+    } else if c.secure {
+        DEFAULT_SECURE_PORT
+    } else {
+        DEFAULT_PORT
+    }
+}
+
+priv fn decode_pct(raw: str, label: str) -> str from {} fails { Error } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config("invalid percent escape in ${label}")
+    }
+    out
+}
+
+priv fn check_no_control(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail Error.Config("control character not allowed in ${label}")
+        }
+    }
+}
+
+priv fn check_no_nul_cfg(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    if std.bytes.find_byte(bs, 0u64, bs.len(), 0u8) < bs.len() {
+        fail Error.Config("NUL byte not allowed in ${label}")
+    }
+}
+
+/// Validates a `Config` before dialing or sending the client `Hello`.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.host.len() == 0u64 {
+        fail Error.Config("missing host")
+    }
+    if config.user.len() == 0u64 {
+        fail Error.Config("missing user")
+    }
+    if config.insert_block_rows == 0u64 {
+        fail Error.Config("insert_block_rows must be at least 1")
+    }
+    check_no_control(config.host, "host")?
+    check_no_control(config.user, "user")?
+    check_no_control(config.database, "database")?
+    check_no_nul_cfg(config.password, "password")?
+    for i in 0u64..config.settings.len() {
+        let name: str = config.settings[i].name
+        let value: str = config.settings[i].value
+        if name.len() == 0u64 {
+            fail Error.Config("setting name must not be empty")
+        }
+        check_no_control(name, "setting name")?
+        check_no_nul_cfg(value, "setting value")?
+    }
+}
+
+priv fn parse_timeout_ms(val: str, label: str) -> u64 fails { Error } {
+    let bs: [u8] = val
+    if bs.len() == 0u64 { fail Error.Config("empty ${label}") }
+    for i in 0u64..bs.len() {
+        if !std.text.is_ascii_digit(bs[i]) {
+            fail Error.Config("invalid ${label}")
+        }
+    }
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config("invalid ${label}"),
+        std.Overflow { .. } => fail Error.Config("${label} overflow"),
+    }
+}
+
+priv fn parse_secure_flag(val: str) -> bool fails { Error } {
+    if std.text.eq_ignore_ascii_case(val, "1") || std.text.eq_ignore_ascii_case(val, "true") { return true }
+    if std.text.eq_ignore_ascii_case(val, "0") || std.text.eq_ignore_ascii_case(val, "false") { return false }
+    fail Error.Config("invalid secure flag: ${val}")
+}
+
+/// Parses a `clickhouse://` (plain) or `clickhouses://` (TLS) connection URI into a validated
+/// `Config`.
+///
+/// `user:password@` is optional (defaults to user `default`, empty password); the path is the
+/// database (default `default`). Supported query parameters: `connect_timeout` (ms),
+/// `send_receive_timeout` (ms), and `secure` (`true`/`false`) for explicit schemes.
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    if url.len() == 0u64 {
+        fail Error.Config("empty ClickHouse URL")
+    }
+    let parsed: std.url.View = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid ClickHouse URL")
+    }
+    let scheme: str = std.text.lower(parsed.scheme)
+    let secure: bool = if scheme == "clickhouse" {
+        false
+    } else if scheme == "clickhouses" {
+        true
+    } else {
+        fail Error.Config("unsupported URL scheme: ${scheme}")
+    }
+    if parsed.host.len() == 0u64 {
+        fail Error.Config("missing host")
+    }
+    let host: str = if std.text.byte(parsed.host, 0u64) == '[' {
+        let hlen: u64 = parsed.host.len()
+        if hlen < 3u64 || std.text.byte(parsed.host, hlen - 1u64) != ']' {
+            fail Error.Config("invalid IPv6 host")
+        }
+        std.text.lower(parsed.host[1u64..(hlen - 1u64)])
+    } else {
+        decode_pct(std.text.lower(parsed.host), "host")?
+    }
+    let port: u16 = match parsed.port {
+        .Some(0u16) => fail Error.Config("invalid port: 0"),
+        .Some(p) => p,
+        .None => if secure { DEFAULT_SECURE_PORT } else { DEFAULT_PORT },
+    }
+    let user: str = "default"
+    let password: str = ""
+    let ui_len: u64 = parsed.userinfo.len()
+    if ui_len > 0u64 {
+        let colon: u64 = std.text.find_byte_in(parsed.userinfo, 0u64, ui_len, ':')
+        if colon < ui_len {
+            user = decode_pct(parsed.userinfo[0u64..colon], "user")?
+            password = decode_pct(parsed.userinfo[(colon + 1u64)..], "password")?
+        } else {
+            user = decode_pct(parsed.userinfo, "user")?
+        }
+    }
+    let database: str = if parsed.path.len() == 0u64 || parsed.path == "/" {
+        "default"
+    } else {
+        let db_start: u64 = if std.text.byte(parsed.path, 0u64) == '/' { 1u64 } else { 0u64 }
+        let db_len: u64 = parsed.path.len()
+        if std.text.find_byte_in(parsed.path, db_start, db_len, '/') < db_len {
+            fail Error.Config("invalid database path")
+        }
+        let dec_db: str = decode_pct(parsed.path[db_start..], "database")?
+        if dec_db.len() == 0u64 { "default" } else { dec_db }
+    }
+    let connect_timeout_ms: u64 = 10_000u64
+    let send_receive_timeout_ms: u64 = 0u64
+    let secure_override: bool = secure
+    if parsed.query is .Some(q) {
+        let qlen: u64 = q.len()
+        let pos: u64 = 0u64
+        while pos < qlen {
+            let amp: u64 = std.text.find_byte_in(q, pos, qlen, '&')
+            if amp > pos {
+                let eq: u64 = std.text.find_byte_in(q, pos, amp, '=')
+                let k: str = decode_pct(q[pos..eq], "query key")?
+                let v: str = if eq < amp { decode_pct(q[(eq + 1u64)..amp], "query value")? } else { "" }
+                if k == "connect_timeout" {
+                    connect_timeout_ms = parse_timeout_ms(v, "connect_timeout")?
+                } else if k == "send_receive_timeout" {
+                    send_receive_timeout_ms = parse_timeout_ms(v, "send_receive_timeout")?
+                } else if k == "secure" {
+                    secure_override = parse_secure_flag(v)?
+                } else {
+                    fail Error.Config("unknown ClickHouse URL parameter '${k}'")
+                }
+            }
+            pos = amp + 1u64
+        }
+    }
+    let cfg: Config = Config {
+        host,
+        port,
+        user,
+        password,
+        database,
+        secure: secure_override,
+        connect_timeout_ms,
+        send_receive_timeout_ms,
+        insert_block_rows: 8192u64,
+    }
+    validate_config(cfg)?
+    cfg
+}

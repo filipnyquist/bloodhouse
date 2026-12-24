@@ -1,0 +1,156 @@
+/// Server-side query parameters (`{name:Type}` placeholders).
+namespace clickhouse
+
+/// One bound query parameter sent in the `param_<name>` settings for the `{name:Type}` syntax.
+@derive(Show)
+pub struct QueryParam {
+    pub name: str,
+    pub value: Value,
+}
+
+priv fn escape_sql_string_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        if b == 92u8 { out.push_str("\\\\") }
+        else if b == 39u8 { out.push_str("\\'") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 0u8 { out.push_str("\\0") }
+        else if b == 7u8 { out.push_str("\\a") }
+        else if b == 11u8 { out.push_str("\\v") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn escape_sql_string(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let bytes: [u8] = s
+    escape_sql_string_bytes(mut out, bytes)
+    out.to_str() ?? ""
+}
+
+priv fn push_pad2(mut s: str, v: u64) {
+    if v < 10u64 { std.text.push(mut s, "0") }
+    std.text.push_u64(mut s, v)
+}
+
+priv fn format_date_days(days: i64) -> str fails { Error } {
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m0: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let y: i64 = y0 + (if m0 <= 2i64 { 1i64 } else { 0i64 })
+    if y < 0i64 || y > 9999i64 { fail Error.TypeMismatch("date year out of range") }
+    let out: str = ""
+    std.text.push_u64(mut out, y.to_u64())
+    std.text.push(mut out, "-")
+    push_pad2(mut out, m0.to_u64())
+    std.text.push(mut out, "-")
+    push_pad2(mut out, d.to_u64())
+    out
+}
+
+priv fn format_datetime_utc(secs: i64) -> str fails { Error } {
+    let days: i64 = if secs >= 0i64 { secs / 86_400i64 } else { -((-secs + 86_399i64) / 86_400i64) }
+    let rem: i64 = secs - days * 86_400i64
+    let hh: i64 = rem / 3600i64
+    let mm: i64 = (rem % 3600i64) / 60i64
+    let ss: i64 = rem % 60i64
+    let out: str = format_date_days(days)?
+    std.text.push(mut out, " ")
+    push_pad2(mut out, hh.to_u64())
+    std.text.push(mut out, ":")
+    push_pad2(mut out, mm.to_u64())
+    std.text.push(mut out, ":")
+    push_pad2(mut out, ss.to_u64())
+    out
+}
+
+priv fn format_float(v: f64) -> str {
+    std.text.show<f64>(v)
+}
+
+/// Renders `v` as a ClickHouse SQL literal for embedding inside a collection parameter.
+priv fn sql_literal(move v: Value) -> str fails { Error } {
+    match move v {
+        .Null => "NULL",
+        .UInt(x) => std.text.show<u64>(x),
+        .Int(x) => std.text.show<i64>(x),
+        .Float(x) => format_float(x),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Str(s) => "'${escape_sql_string(s)}'",
+        .Bytes(bytes) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte(39u8)
+            escape_sql_string_bytes(mut out, bytes.view_of())
+            out.push_byte(39u8)
+            out.to_str() ?? ""
+        }
+        .Date(days) => "'${format_date_days(days.to_i64())?}'",
+        .DateTime(secs) => "'${format_datetime_utc(secs)?}'",
+        .DateTime64(ticks) => std.text.show<i64>(ticks),
+        .Uuid(bytes) => "'${format_uuid(bytes)}'",
+        .Array(items) => {
+            let out: str = "["
+            for i in 0u64..items.len() {
+                if i > 0u64 { std.text.push(mut out, ", ") }
+                std.text.push(mut out, sql_literal(items[i].clone())?)
+            }
+            std.text.push(mut out, "]")
+            out
+        }
+        .Tuple(items) => {
+            let out: str = "("
+            for i in 0u64..items.len() {
+                if i > 0u64 { std.text.push(mut out, ", ") }
+                std.text.push(mut out, sql_literal(items[i].clone())?)
+            }
+            std.text.push(mut out, ")")
+            out
+        }
+        .Map(_) => fail Error.Unsupported("Map values are not supported as query parameters"),
+    }
+}
+
+/// Formats `v` as the `param_<name>` setting value ClickHouse parses for `{name:Type}`.
+///
+/// Collection literals (`Array`, `Tuple`) are wrapped in a quoted, escaped string as ClickHouse
+/// expects; scalars are SQL literals. `DateTime` values format as UTC `YYYY-MM-DD HH:MM:SS`.
+pub fn format_param_value(move v: Value) -> str fails { Error } {
+    match move v {
+        .Str(s) => "'${escape_sql_string(s)}'",
+        .Bytes(bytes) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte(39u8)
+            escape_sql_string_bytes(mut out, bytes.view_of())
+            out.push_byte(39u8)
+            out.to_str() ?? ""
+        }
+        .Array(items) => {
+            let inner: str = sql_literal(Value.Array(items))?
+            "'${escape_sql_string(inner)}'"
+        }
+        .Tuple(items) => {
+            let inner: str = sql_literal(Value.Tuple(items))?
+            "'${escape_sql_string(inner)}'"
+        }
+        .Map(_) => fail Error.Unsupported("Map values are not supported as query parameters"),
+        .Null => "'\\\\N'",
+        .UInt(x) => "'${std.text.show<u64>(x)}'",
+        .Int(x) => "'${std.text.show<i64>(x)}'",
+        .Float(x) => "'${format_float(x)}'",
+        .Bool(b) => if b { "'true'" } else { "'false'" },
+        .Date(days) => "'${format_date_days(days.to_i64())?}'",
+        .DateTime(secs) => "'${format_datetime_utc(secs)?}'",
+        .DateTime64(ticks) => "'${std.text.show<i64>(ticks)}'",
+        .Uuid(bytes) => "'${format_uuid(bytes)}'",
+    }
+}

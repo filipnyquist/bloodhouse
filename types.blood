@@ -1,0 +1,479 @@
+/// ClickHouse column types, decoded values, and blocks.
+namespace clickhouse
+
+/// One decoded value from a ClickHouse column.
+///
+/// String columns decode to [[Str]] when the bytes are valid UTF-8, otherwise [[Bytes]].
+/// FixedString values decode to [[Bytes]] without trimming padding. `Enum8`/`Enum16` decode
+/// to [[Str]] holding the enum name. `IPv4` decodes to dotted-quad [[Str]]. `DateTime64`
+/// holds the raw scaled tick count.
+@derive(Show)
+pub enum Value {
+    Null,
+    UInt(u64),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(str),
+    Bytes(Vec<u8>),
+    /// Days since 1970-01-01 (`Date` and `Date32`).
+    Date(i32),
+    /// Unix seconds (`DateTime`).
+    DateTime(i64),
+    /// Raw ticks (`DateTime64(scale)`).
+    DateTime64(i64),
+    /// Standard big-endian 16-byte UUID.
+    Uuid([u8; 16]),
+    Array(Vec<Value>),
+    Tuple(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+}
+
+/// True for [[Value.Null]].
+pub fn Value.is_null(v: Value) -> bool {
+    v is Value.Null
+}
+
+/// Parsed ClickHouse column type.
+@derive(Show)
+pub enum TypeSpec {
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Bool,
+    String,
+    FixedString { width: u64 },
+    Date,
+    Date32,
+    DateTime,
+    DateTime64 { scale: u8 },
+    Uuid,
+    IPv4,
+    IPv6,
+    Enum8 { pairs: Vec<(str, i8)> },
+    Enum16 { pairs: Vec<(str, i16)> },
+    Nullable { inner: Box<TypeSpec> },
+    Array { inner: Box<TypeSpec> },
+    LowCardinality { inner: Box<TypeSpec> },
+    Tuple { items: Vec<TypeSpec> },
+    Map { key: Box<TypeSpec>, value: Box<TypeSpec> },
+}
+
+/// Column name and declared ClickHouse type from a result header.
+pub struct ColumnInfo {
+    pub name: str,
+    pub type_name: str,
+}
+
+/// One decoded column: metadata plus one [[Value]] per row.
+pub struct Column {
+    pub name: str,
+    pub type_name: str,
+    pub data: Vec<Value>,
+}
+
+/// A decoded ClickHouse data block, column-oriented.
+pub struct Block {
+    pub columns: Vec<Column>,
+}
+
+/// Number of rows in `b` (0 when it has no columns).
+pub fn Block.rows_len(b: Block) -> u64 {
+    if b.columns.len() == 0u64 { return 0u64 }
+    b.columns[0u64].data.len()
+}
+
+/// Builds row `row` across every column of `b`.
+pub fn Block.row(b: Block, row: u64) -> Option<Vec<Value>> {
+    if row >= b.rows_len() { return .None }
+    let out: Vec<Value> = []
+    for ci in 0u64..b.columns.len() {
+        let data: Vec<Value> = b.columns[ci].data
+        if row >= data.len() { return .None }
+        out.push(data[row].clone())
+    }
+    .Some(move out)
+}
+
+/// Returns column index named `name`, if present.
+pub fn Block.column_index(b: Block, name: str) -> Option<u64> {
+    for i in 0u64..b.columns.len() {
+        if b.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// ── Type parsing ────────────────────────────────────────────────────────────
+
+priv fn skip_ws(s: str, i0: u64) -> u64 {
+    let i: u64 = i0
+    let n: u64 = s.len()
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n: u64 = s.len()
+    let a: u64 = skip_ws(s, 0u64)
+    let b: u64 = n
+    while b > a {
+        let c: u8 = s.byte(b - 1u64)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { b -= 1u64 } else { break }
+    }
+    s[a..b].clone()
+}
+
+/// Splits `s` at top-level commas (outside parentheses and single-quoted strings).
+priv fn split_type_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    let depth: u64 = 0u64
+    let in_quote: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_quote {
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == 39u8 {
+                in_quote = false
+            }
+        } else if c == 39u8 {
+            in_quote = true
+        } else if c == 40u8 {
+            depth += 1u64
+        } else if c == 41u8 {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if c == 44u8 && depth == 0u64 {
+            out.push(trim_ws(s[start..i]))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        let last: str = trim_ws(s[start..n])
+        if last.len() > 0u64 || out.len() > 0u64 { out.push(last) }
+    }
+    out
+}
+
+priv fn strip_wrapper(s: str, prefix: str) -> Option<str> {
+    let n: u64 = s.len()
+    let p: u64 = prefix.len()
+    if n >= p + 2u64 && s.starts_with(prefix) && s.byte(n - 1u64) == 41u8 {
+        .Some(s[p..(n - 1u64)].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_unsigned_digits(s: str) -> Option<u64> {
+    let t: str = trim_ws(s)
+    if t.len() == 0u64 { return .None }
+    for i in 0u64..t.len() {
+        if !std.text.is_ascii_digit(t.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed
+}
+
+/// Parses an enum argument list `'a' = 1, 'b' = -2` into name/value pairs.
+priv fn parse_enum_pairs(s: str) -> Vec<(str, i64)> fails { Error } {
+    let out: Vec<(str, i64)> = []
+    let parts: Vec<str> = split_type_args(s)
+    for part in parts {
+        let p: str = trim_ws(part)
+        if p.len() == 0u64 { continue }
+        if p.byte(0u64) != 39u8 { fail Error.Protocol("malformed Enum type: ${s}") }
+        let name_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let esc: bool = false
+        let i: u64 = 1u64
+        let closed: bool = false
+        while i < p.len() {
+            let c: u8 = p.byte(i)
+            if esc {
+                if c == 110u8 { name_b.push_byte(10u8) }
+                else if c == 116u8 { name_b.push_byte(9u8) }
+                else if c == 114u8 { name_b.push_byte(13u8) }
+                else if c == 110u8 { name_b.push_byte(10u8) }
+                else if c == 98u8 { name_b.push_byte(8u8) }
+                else if c == 102u8 { name_b.push_byte(12u8) }
+                else if c == 48u8 { name_b.push_byte(0u8) }
+                else { name_b.push_byte(c) }
+                esc = false
+            } else if c == 92u8 {
+                esc = true
+            } else if c == 39u8 {
+                closed = true
+                i += 1u64
+                break
+            } else {
+                name_b.push_byte(c)
+            }
+            i += 1u64
+        }
+        if !closed { fail Error.Protocol("malformed Enum type: ${s}") }
+        let name: str = try { name_b.to_str()? } catch {
+            _ => fail Error.Protocol("Enum name is not valid UTF-8 in type: ${s}"),
+        }
+        while i < p.len() && (p.byte(i) == 32u8 || p.byte(i) == 9u8) { i += 1u64 }
+        if i >= p.len() || p.byte(i) != 61u8 { fail Error.Protocol("malformed Enum type: ${s}") }
+        i += 1u64
+        let num_text: str = trim_ws(p[i..p.len()])
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(num_text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+        let num: i64 = parsed ?? fail Error.Protocol("malformed Enum value in type: ${s}")
+        out.push((name, num))
+    }
+    out
+}
+
+priv fn parse_tuple_arg(s: str) -> TypeSpec fails { Error } {
+    let t: str = trim_ws(s)
+    let n: u64 = t.len()
+    let depth: u64 = 0u64
+    let in_quote: bool = false
+    let first_space: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = t.byte(i)
+        if in_quote {
+            if c == 39u8 { in_quote = false }
+        } else if c == 39u8 {
+            in_quote = true
+        } else if c == 40u8 {
+            depth += 1u64
+        } else if c == 41u8 {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if (c == 32u8 || c == 9u8) && depth == 0u64 && first_space == n {
+            first_space = i
+        }
+        i += 1u64
+    }
+    if first_space < n {
+        let field_name: str = t[0u64..first_space]
+        let rest: str = trim_ws(t[(first_space + 1u64)..n])
+        let ident: bool = field_name.len() > 0u64
+        for j in 0u64..field_name.len() {
+            let c: u8 = field_name.byte(j)
+            let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 96u8
+            if !ok { ident = false }
+        }
+        if ident && rest.len() > 0u64 {
+            return parse_type_name(rest)?
+        }
+    }
+    parse_type_name(t)?
+}
+
+/// Parses a ClickHouse type name (for example `Nullable(Array(UInt64))`) into a [[TypeSpec]].
+pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
+    let s: str = trim_ws(name)
+    if s == "UInt8" { return .UInt8 }
+    if s == "UInt16" { return .UInt16 }
+    if s == "UInt32" { return .UInt32 }
+    if s == "UInt64" { return .UInt64 }
+    if s == "Int8" { return .Int8 }
+    if s == "Int16" { return .Int16 }
+    if s == "Int32" { return .Int32 }
+    if s == "Int64" { return .Int64 }
+    if s == "Float32" { return .Float32 }
+    if s == "Float64" { return .Float64 }
+    if s == "Bool" { return .Bool }
+    if s == "String" { return .String }
+    if s == "Date" { return .Date }
+    if s == "Date32" { return .Date32 }
+    if s == "DateTime" { return .DateTime }
+    if s == "UUID" { return .Uuid }
+    if s == "IPv4" { return .IPv4 }
+    if s == "IPv6" { return .IPv6 }
+    if strip_wrapper(s, "Nullable(") is .Some(inner) {
+        return .Nullable { inner: Box.new(parse_type_name(inner)?) }
+    }
+    if strip_wrapper(s, "Array(") is .Some(inner) {
+        return .Array { inner: Box.new(parse_type_name(inner)?) }
+    }
+    if strip_wrapper(s, "LowCardinality(") is .Some(inner) {
+        return .LowCardinality { inner: Box.new(parse_type_name(inner)?) }
+    }
+    if strip_wrapper(s, "FixedString(") is .Some(inner) {
+        let n: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed FixedString type: ${s}")
+        return .FixedString { width: n }
+    }
+    if strip_wrapper(s, "DateTime64(") is .Some(inner) {
+        let args: Vec<str> = split_type_args(inner)
+        let scale: u64 = if args.len() == 0u64 { 3u64 } else { parse_unsigned_digits(args[0u64]) ?? fail Error.Protocol("malformed DateTime64 type: ${s}") }
+        if scale > 9u64 { fail Error.Protocol("DateTime64 scale out of range: ${s}") }
+        return .DateTime64 { scale: scale.to_u8() }
+    }
+    if strip_wrapper(s, "DateTime(") is .Some(_inner) {
+        return .DateTime
+    }
+    if strip_wrapper(s, "Enum8(") is .Some(inner) {
+        let pairs: Vec<(str, i64)> = parse_enum_pairs(inner)?
+        let narrowed: Vec<(str, i8)> = []
+        for (nm, v) in pairs {
+            if v < -128i64 || v > 127i64 { fail Error.Protocol("Enum8 value out of range in type: ${s}") }
+            narrowed.push((move nm, v.to_i8()))
+        }
+        return .Enum8 { pairs: move narrowed }
+    }
+    if strip_wrapper(s, "Enum16(") is .Some(inner) {
+        let pairs: Vec<(str, i64)> = parse_enum_pairs(inner)?
+        let narrowed: Vec<(str, i16)> = []
+        for (nm, v) in pairs {
+            if v < -32768i64 || v > 32767i64 { fail Error.Protocol("Enum16 value out of range in type: ${s}") }
+            narrowed.push((move nm, v.to_i16()))
+        }
+        return .Enum16 { pairs: move narrowed }
+    }
+    if strip_wrapper(s, "Tuple(") is .Some(inner) {
+        let args: Vec<str> = split_type_args(inner)
+        let types: Vec<TypeSpec> = []
+        for a in args { types.push(parse_tuple_arg(a)?) }
+        return .Tuple { items: move types }
+    }
+    if strip_wrapper(s, "Map(") is .Some(inner) {
+        let args: Vec<str> = split_type_args(inner)
+        if args.len() != 2u64 { fail Error.Protocol("malformed Map type: ${s}") }
+        return .Map { key: Box.new(parse_type_name(args[0u64])?), value: Box.new(parse_type_name(args[1u64])?) }
+    }
+    if strip_wrapper(s, "SimpleAggregateFunction(") is .Some(inner) {
+        let args: Vec<str> = split_type_args(inner)
+        if args.len() < 2u64 { fail Error.Protocol("malformed SimpleAggregateFunction type: ${s}") }
+        return parse_type_name(args[args.len() - 1u64])?
+    }
+    fail Error.UnsupportedType(s)
+}
+
+// ── Value helpers ───────────────────────────────────────────────────────────
+
+/// Converts an owned string to a [[Value]], preserving bytes that are not valid UTF-8.
+pub fn value_from_bytes(move bytes: Vec<u8>) -> Value {
+    let view: [u8] = bytes.view_of()
+    match (try { std.bytes.to_str(view)? }) {
+        .Ok(s) => Value.Str(move s),
+        .Err(_) => Value.Bytes(move bytes),
+    }
+}
+
+/// Raw UTF-8 bytes of a string-like [[Value]] (`Str` or `Bytes`), or `None` for other variants.
+pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        .Str(s) => .Some(std.bytes.of_str(s)),
+        .Bytes(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+/// The `u64` of `Value.UInt`, or `None` for another variant.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .UInt(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The `i64` of `Value.Int`, or `None` for another variant.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The `f64` of `Value.Float`, or `None` for another variant.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The `bool` of `Value.Bool`, or `None` for another variant.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// The string of `Value.Str`, or `None` for another variant.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Formats a 16-byte big-endian UUID as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn format_uuid(bytes: [u8; 16]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push_byte(45u8) }
+        let b: u8 = bytes[i]
+        out.push_byte(hex_lower(b >> 4u8))
+        out.push_byte(hex_lower(b & 15u8))
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (with optional braces) into 16 big-endian bytes.
+pub fn parse_uuid(text: str) -> Option<[u8; 16]> {
+    let s: str = text.trim()
+    let a: u64 = if s.len() > 0u64 && s.byte(0u64) == 123u8 { 1u64 } else { 0u64 }
+    let b: u64 = s.len()
+    if b > a && s.byte(b - 1u64) == 125u8 { b -= 1u64 }
+    let body: str = s[a..b]
+    if body.len() != 36u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    let oi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if body.byte(i) != 45u8 { return .None }
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= 36u64 { return .None }
+        let hi: Option<u8> = hex_from(body.byte(i))
+        let lo: Option<u8> = hex_from(body.byte(i + 1u64))
+        if hi is .None || lo is .None { return .None }
+        if oi >= 16u64 { return .None }
+        out[oi] = (hi ?? 0u8) * 16u8 + (lo ?? 0u8)
+        oi += 1u64
+        i += 2u64
+    }
+    if oi != 16u64 { return .None }
+    .Some(out)
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn hex_from(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}

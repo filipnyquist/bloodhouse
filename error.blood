@@ -1,0 +1,37 @@
+/// ClickHouse server exceptions and client error taxonomy.
+namespace clickhouse
+
+/// One exception from a ClickHouse `Exception` packet, including any nested exceptions.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: i32 = 0i32,
+    pub name: str = "",
+    pub message: str = "",
+    pub stack_trace: str = "",
+    pub nested: Vec<ServerError> = [],
+}
+
+/// True for server exceptions that report a query timeout (`TIMEOUT_EXCEEDED` 159, `TOO_SLOW` 160).
+pub fn ServerError.is_timeout(e: ServerError) -> bool {
+    e.code == 159i32 || e.code == 160i32
+}
+
+/// True for server exceptions that report failed authentication (516, 517).
+pub fn ServerError.is_auth(e: ServerError) -> bool {
+    e.code == 516i32 || e.code == 517i32
+}
+
+/// Uniform error type returned by `pkg/clickhouse` operations.
+@derive(Eq, Show)
+pub enum Error {
+    Config(str),
+    Io(str),
+    Tls(str),
+    Protocol(str),
+    Server(ServerError),
+    Closed,
+    Timeout,
+    UnsupportedType(str),
+    TypeMismatch(str),
+    Unsupported(str),
+}

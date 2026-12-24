@@ -1,0 +1,895 @@
+/// ClickHouse native block decoding and encoding for supported column types.
+namespace clickhouse
+
+priv const MAX_BLOCK_BYTES: u64 = 1_073_741_824u64
+priv const LC_VERSION: u64 = 1u64
+priv const LC_FLAGS: u64 = 0x600u64
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+/// Reads a ClickHouse `Block` (rev >= 51903 format, uncompressed) from `c`.
+priv fn read_block(mut c: Conn) -> Block needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // BlockInfo: field 1 (is_overflows u8), field 2 (bucket_num i32), terminator 0.
+    while true {
+        let field: u64 = read_varint(mut c)?
+        if field == 0u64 { break }
+        if field == 1u64 {
+            let _ = read_u8(mut c)?
+        } else if field == 2u64 {
+            let _ = read_i32(mut c)?
+        } else {
+            fail Error.Protocol("unknown BlockInfo field ${field}")
+        }
+    }
+    let n_cols: u64 = read_varint(mut c)?
+    let n_rows: u64 = read_varint(mut c)?
+    if n_cols > 100_000u64 {
+        fail Error.Protocol("block has too many columns: ${n_cols}")
+    }
+    let cols: Vec<Column> = Vec.with_capacity<Column>(n_cols)
+    for _ in 0u64..n_cols {
+        let name: str = read_str(mut c)?
+        let type_name: str = read_str(mut c)?
+        if c.revision >= REV_CUSTOM_SERIALIZATION {
+            let custom: u8 = read_u8(mut c)?
+            if custom != 0u8 {
+                fail Error.Unsupported("custom/sparse column serialization is not supported")
+            }
+        }
+        let data: Vec<Value> = Vec.new<Value>()
+        if n_rows > 0u64 {
+            let spec: TypeSpec = parse_type_name(type_name)?
+            data = decode_column(mut c, spec, n_rows)?
+        }
+        cols.push(Column { name, type_name, data })
+    }
+    Block { columns: cols }
+}
+
+priv fn read_enum_name(mapping: [(str, i8)], raw: i8) -> str fails { Error } {
+    for i in 0u64..mapping.len() {
+        if mapping[i].1 == raw { return mapping[i].0.clone() }
+    }
+    fail Error.Protocol("server returned unknown Enum8 value ${raw}")
+}
+
+priv fn read_enum_name16(mapping: [(str, i16)], raw: i16) -> str fails { Error } {
+    for i in 0u64..mapping.len() {
+        if mapping[i].1 == raw { return mapping[i].0.clone() }
+    }
+    fail Error.Protocol("server returned unknown Enum16 value ${raw}")
+}
+
+priv fn uuid_from_wire(hi: u64, lo: u64) -> [u8; 16] {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u64_be(hi)
+    b.push_u64_be(lo)
+    let view: [u8] = b.view_of()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = view[i] }
+    out
+}
+
+priv fn format_ipv4(v: u32) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, (v >> 24u32).to_u64())
+    std.text.push(mut s, ".")
+    std.text.push_u64(mut s, ((v >> 16u32) & 255u32).to_u64())
+    std.text.push(mut s, ".")
+    std.text.push_u64(mut s, ((v >> 8u32) & 255u32).to_u64())
+    std.text.push(mut s, ".")
+    std.text.push_u64(mut s, (v & 255u32).to_u64())
+    s
+}
+
+priv fn parse_dotted_ipv4(text: str) -> Option<u32> {
+    let s: str = text.trim()
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let v: u32 = 0u32
+    for part in parts {
+        let p: str = part.trim()
+        if p.len() == 0u64 { return .None }
+        let n: u64 = std.num.parse_u64(p) ?? return .None
+        if n > 255u64 { return .None }
+        v = (v << 8u32) | n.to_u32()
+    }
+    .Some(v)
+}
+
+/// Decodes `n` rows of `spec` from the stream.
+priv fn decode_column(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    match spec {
+        .UInt8 => {
+            for _ in 0u64..n { let v = read_u8(mut c)?; out.push(Value.UInt(v.to_u64())) }
+        }
+        .UInt16 => {
+            for _ in 0u64..n { let v = read_u16(mut c)?; out.push(Value.UInt(v.to_u64())) }
+        }
+        .UInt32 => {
+            for _ in 0u64..n { let v = read_u32(mut c)?; out.push(Value.UInt(v.to_u64())) }
+        }
+        .UInt64 => {
+            for _ in 0u64..n { let v = read_u64(mut c)?; out.push(Value.UInt(v)) }
+        }
+        .Int8 => {
+            for _ in 0u64..n { let v = read_u8(mut c)?.to_i8(); out.push(Value.Int(v.to_i64())) }
+        }
+        .Int16 => {
+            for _ in 0u64..n { let v = read_i16(mut c)?; out.push(Value.Int(v.to_i64())) }
+        }
+        .Int32 => {
+            for _ in 0u64..n { let v = read_i32(mut c)?; out.push(Value.Int(v.to_i64())) }
+        }
+        .Int64 => {
+            for _ in 0u64..n { let v = read_i64(mut c)?; out.push(Value.Int(v)) }
+        }
+        .Float32 => {
+            for _ in 0u64..n { let v = read_f32(mut c)?; out.push(Value.Float(v.to_f64())) }
+        }
+        .Float64 => {
+            for _ in 0u64..n { let v = read_f64(mut c)?; out.push(Value.Float(v)) }
+        }
+        .Bool => {
+            for _ in 0u64..n { let v = read_u8(mut c)?; out.push(Value.Bool(v != 0u8)) }
+        }
+        .String => {
+            for _ in 0u64..n {
+                let len: u64 = read_varint(mut c)?
+                let bytes: Vec<u8> = read_bytes_vec(mut c, len)?
+                out.push(value_from_bytes(move bytes))
+            }
+        }
+        .FixedString { width } => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, width)?
+                out.push(Value.Bytes(move bytes))
+            }
+        }
+        .Date => {
+            for _ in 0u64..n { let v = read_u16(mut c)?; out.push(Value.Date(v.to_i32())) }
+        }
+        .Date32 => {
+            for _ in 0u64..n { let v = read_i32(mut c)?; out.push(Value.Date(v)) }
+        }
+        .DateTime => {
+            for _ in 0u64..n { let v = read_u32(mut c)?; out.push(Value.DateTime(v.to_i64())) }
+        }
+        .DateTime64 { scale: _scale } => {
+            for _ in 0u64..n { let v = read_i64(mut c)?; out.push(Value.DateTime64(v)) }
+        }
+        .Uuid => {
+            for _ in 0u64..n {
+                let hi: u64 = read_u64(mut c)?
+                let lo: u64 = read_u64(mut c)?
+                out.push(Value.Uuid(uuid_from_wire(hi, lo)))
+            }
+        }
+        .IPv4 => {
+            for _ in 0u64..n {
+                let v: u32 = read_u32(mut c)?
+                out.push(Value.Str(format_ipv4(v)))
+            }
+        }
+        .IPv6 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 16u64)?
+                out.push(Value.Bytes(move bytes))
+            }
+        }
+        .Enum8 { pairs: mapping } => {
+            for _ in 0u64..n {
+                let raw: i8 = read_u8(mut c)?.to_i8()
+                out.push(Value.Str(read_enum_name(mapping.view_of(), raw)?))
+            }
+        }
+        .Enum16 { pairs: mapping } => {
+            for _ in 0u64..n {
+                let raw: i16 = read_i16(mut c)?
+                out.push(Value.Str(read_enum_name16(mapping.view_of(), raw)?))
+            }
+        }
+        .Nullable { inner: inner_box } => {
+            let nulls: Vec<u8> = read_bytes_vec(mut c, n)?
+            let inner: TypeSpec = inner_box.view().to_owned()
+            let inner_vals: Vec<Value> = decode_column(mut c, inner, n)?
+            for i in 0u64..n {
+                if nulls[i] != 0u8 {
+                    out.push(Value.Null)
+                } else {
+                    out.push(inner_vals[i].clone())
+                }
+            }
+        }
+        .Array { inner: inner_box } => {
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+            for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+            let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
+            let inner: TypeSpec = inner_box.view().to_owned()
+            let flat: Vec<Value> = decode_column(mut c, inner, total)?
+            let start: u64 = 0u64
+            for i in 0u64..n {
+                let end: u64 = offsets[i]
+                if end < start || end > total {
+                    fail Error.Protocol("Array offsets are not monotonic")
+                }
+                let row: Vec<Value> = Vec.with_capacity<Value>(end - start)
+                for j in start..end { row.push(flat[j].clone()) }
+                out.push(Value.Array(move row))
+                start = end
+            }
+        }
+        .Tuple { items: types } => {
+            let cols: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(types.len())
+            for t in types {
+                cols.push(decode_column(mut c, t, n)?)
+            }
+            for i in 0u64..n {
+                let tup: Vec<Value> = Vec.with_capacity<Value>(cols.len())
+                for j in 0u64..cols.len() { tup.push(cols[j][i].clone()) }
+                out.push(Value.Tuple(move tup))
+            }
+        }
+        .Map { key: key_box, value: val_box } => {
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+            for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+            let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
+            let key_spec: TypeSpec = key_box.view().to_owned()
+            let val_spec: TypeSpec = val_box.view().to_owned()
+            let keys: Vec<Value> = decode_column(mut c, key_spec, total)?
+            let vals: Vec<Value> = decode_column(mut c, val_spec, total)?
+            let start: u64 = 0u64
+            for i in 0u64..n {
+                let end: u64 = offsets[i]
+                if end < start || end > total {
+                    fail Error.Protocol("Map offsets are not monotonic")
+                }
+                let entries: Vec<(Value, Value)> = Vec.with_capacity<(Value, Value)>(end - start)
+                for j in start..end {
+                    entries.push((keys[j].clone(), vals[j].clone()))
+                }
+                out.push(Value.Map(move entries))
+                start = end
+            }
+        }
+        .LowCardinality { inner: inner_box } => {
+            let version: u64 = read_u64(mut c)?
+            if version != LC_VERSION {
+                fail Error.Protocol("unsupported LowCardinality serialization version ${version}")
+            }
+            let ser: u64 = read_u64(mut c)?
+            let key_type: u64 = ser & 15u64
+            let index_size: u64 = read_u64(mut c)?
+            let inner: TypeSpec = inner_box.view().to_owned()
+            let dict: Vec<Value> = decode_lc_dictionary(mut c, inner, index_size)?
+            let _num_keys: u64 = read_u64(mut c)?
+            let keys: Vec<u64> = decode_lc_keys(mut c, key_type, n)?
+            for i in 0u64..n {
+                let k: u64 = keys[i]
+                if k >= dict.len() {
+                    fail Error.Protocol("LowCardinality key out of range: ${k}")
+                }
+                out.push(dict[k].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_lc_dictionary(mut c: Conn, inner: TypeSpec, index_size: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if inner is .Nullable { inner: inner_box } {
+        let value_spec: TypeSpec = inner_box.view().to_owned()
+        let raw: Vec<Value> = decode_column(mut c, value_spec, index_size)?
+        let out: Vec<Value> = Vec.with_capacity<Value>(index_size)
+        for i in 0u64..index_size {
+            if i == 0u64 {
+                out.push(Value.Null)
+            } else {
+                out.push(raw[i].clone())
+            }
+        }
+        return out
+    }
+    decode_column(mut c, inner, index_size)?
+}
+
+priv fn decode_lc_keys(mut c: Conn, key_type: u64, n: u64) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    if key_type == 0u64 {
+        for _ in 0u64..n { keys.push(read_u8(mut c)?.to_u64()) }
+    } else if key_type == 1u64 {
+        for _ in 0u64..n { keys.push(read_u16(mut c)?.to_u64()) }
+    } else if key_type == 2u64 {
+        for _ in 0u64..n { keys.push(read_u32(mut c)?.to_u64()) }
+    } else if key_type == 3u64 {
+        for _ in 0u64..n { keys.push(read_u64(mut c)?) }
+    } else {
+        fail Error.Protocol("unsupported LowCardinality key type ${key_type}")
+    }
+    keys
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────
+
+priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block) fails { Error } {
+    if rev >= REV_BLOCK_INFO {
+        put_varint(mut out, 1u64)
+        put_u8(mut out, 0u8)
+        put_varint(mut out, 2u64)
+        put_i32(mut out, -1i32)
+        put_varint(mut out, 0u64)
+    }
+    let n_cols: u64 = b.columns.len()
+    let n_rows: u64 = b.rows_len()
+    put_varint(mut out, n_cols)
+    put_varint(mut out, n_rows)
+    for ci in 0u64..n_cols {
+        let col: Column = b.columns[ci]
+        put_str(mut out, col.name)
+        put_str(mut out, col.type_name)
+        if rev >= REV_CUSTOM_SERIALIZATION { put_u8(mut out, 0u8) }
+        if n_rows > 0u64 {
+            let spec: TypeSpec = parse_type_name(col.type_name)?
+            let data_slice: [Value] = col.data.view_of()
+            encode_column(mut out, spec, data_slice)?
+        }
+    }
+}
+
+/// Writes an empty block (0 columns, 0 rows) used to end external tables and INSERT data.
+priv fn encode_empty_block(mut out: std.bytes.Bytes, rev: u64) fails { Error } {
+    encode_block(mut out, rev, Block { columns: [] })?
+}
+
+priv fn want_u64(v: Value, ctx: str) -> u64 fails { Error } {
+    match v {
+        .UInt(x) => x,
+        .Int(x) => if x < 0i64 { fail Error.TypeMismatch("expected unsigned ${ctx}, got negative ${x}") } else { x.to_u64() },
+        .Bool(b) => if b { 1u64 } else { 0u64 },
+        _ => fail Error.TypeMismatch("expected unsigned integer for ${ctx}"),
+    }
+}
+
+priv fn want_i64(v: Value, ctx: str) -> i64 fails { Error } {
+    match v {
+        .Int(x) => x,
+        .UInt(x) => if x > 9_223_372_036_854_775_807u64 { fail Error.TypeMismatch("value overflows signed ${ctx}") } else { x.to_i64() },
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        _ => fail Error.TypeMismatch("expected signed integer for ${ctx}"),
+    }
+}
+
+priv fn want_f64(v: Value, ctx: str) -> f64 fails { Error } {
+    match v {
+        .Float(x) => x,
+        .UInt(x) => x.to_f64(),
+        .Int(x) => x.to_f64(),
+        _ => fail Error.TypeMismatch("expected number for ${ctx}"),
+    }
+}
+
+priv fn want_bool(v: Value, ctx: str) -> bool fails { Error } {
+    match v {
+        .Bool(b) => b,
+        .UInt(x) => x != 0u64,
+        .Int(x) => x != 0i64,
+        _ => fail Error.TypeMismatch("expected Bool for ${ctx}"),
+    }
+}
+
+priv fn want_bytes(move v: Value, ctx: str) -> Vec<u8> fails { Error } {
+    match v {
+        .Str(s) => std.bytes.of_str(s),
+        .Bytes(b) => b,
+        _ => fail Error.TypeMismatch("expected String/Bytes for ${ctx}"),
+    }
+}
+
+priv fn zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n { v.push(0u8) }
+    v
+}
+
+priv fn default_value(spec: TypeSpec) -> Value {
+    match spec {
+        .UInt8 => Value.UInt(0u64),
+        .UInt16 => Value.UInt(0u64),
+        .UInt32 => Value.UInt(0u64),
+        .UInt64 => Value.UInt(0u64),
+        .Int8 => Value.Int(0i64),
+        .Int16 => Value.Int(0i64),
+        .Int32 => Value.Int(0i64),
+        .Int64 => Value.Int(0i64),
+        .Float32 => Value.Float(0.0f64),
+        .Float64 => Value.Float(0.0f64),
+        .Bool => Value.Bool(false),
+        .String => Value.Str(""),
+        .FixedString { width: _w } => Value.Bytes([]),
+        .Date => Value.Date(0i32),
+        .Date32 => Value.Date(0i32),
+        .DateTime => Value.DateTime(0i64),
+        .DateTime64 { scale: _s } => Value.DateTime64(0i64),
+        .Uuid => Value.Uuid([0u8; 16]),
+        .IPv4 => Value.Str("0.0.0.0"),
+        .IPv6 => Value.Bytes(zero_bytes(16u64)),
+        .Enum8 { pairs: mapping } => {
+            if mapping.len() > 0u64 {
+                Value.Str(mapping[0u64].0.clone())
+            } else {
+                Value.UInt(0u64)
+            }
+        }
+        .Enum16 { pairs: mapping } => {
+            if mapping.len() > 0u64 {
+                Value.Str(mapping[0u64].0.clone())
+            } else {
+                Value.UInt(0u64)
+            }
+        }
+        .Nullable { inner } => default_value(inner.view().to_owned()),
+        .Array { inner: _ } => Value.Array([]),
+        .LowCardinality { inner } => default_value(inner.view().to_owned()),
+        .Tuple { items: types } => {
+            let vals: Vec<Value> = Vec.with_capacity<Value>(types.len())
+            for t in types { vals.push(default_value(t)) }
+            Value.Tuple(move vals)
+        }
+        .Map { key: _, value: _ } => Value.Map([]),
+    }
+}
+
+priv fn enum8_code(mapping: [(str, i8)], v: Value, ctx: str) -> i8 fails { Error } {
+    match v {
+        .Str(s) => {
+            for i in 0u64..mapping.len() {
+                if mapping[i].0 == s { return mapping[i].1 }
+            }
+            fail Error.TypeMismatch("unknown Enum8 name '${s}' for ${ctx}")
+        }
+        .Int(x) => {
+            if x < -128i64 || x > 127i64 { fail Error.TypeMismatch("Enum8 value out of range for ${ctx}") }
+            x.to_i8()
+        }
+        .UInt(x) => {
+            if x > 127u64 { fail Error.TypeMismatch("Enum8 value out of range for ${ctx}") }
+            x.to_i8()
+        }
+        _ => fail Error.TypeMismatch("expected Enum8 name or code for ${ctx}"),
+    }
+}
+
+priv fn enum16_code(mapping: [(str, i16)], v: Value, ctx: str) -> i16 fails { Error } {
+    match v {
+        .Str(s) => {
+            for i in 0u64..mapping.len() {
+                if mapping[i].0 == s { return mapping[i].1 }
+            }
+            fail Error.TypeMismatch("unknown Enum16 name '${s}' for ${ctx}")
+        }
+        .Int(x) => {
+            if x < -32768i64 || x > 32767i64 { fail Error.TypeMismatch("Enum16 value out of range for ${ctx}") }
+            x.to_i16()
+        }
+        .UInt(x) => {
+            if x > 32767u64 { fail Error.TypeMismatch("Enum16 value out of range for ${ctx}") }
+            x.to_i16()
+        }
+        _ => fail Error.TypeMismatch("expected Enum16 name or code for ${ctx}"),
+    }
+}
+
+priv fn pow10(scale: u8) -> i64 {
+    let r: i64 = 1i64
+    for _ in 0u8..scale { r = r * 10i64 }
+    r
+}
+
+/// Encodes `vals` (one [[Value]] per row) for `spec` into `out`.
+priv fn encode_column(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Value]) fails { Error } {
+    match spec {
+        .UInt8 => {
+            for i in 0u64..vals.len() {
+                let x: u64 = want_u64(vals[i].clone(), "UInt8")?
+                if x > 255u64 { fail Error.TypeMismatch("UInt8 value ${x} out of range") }
+                put_u8(mut out, x.to_u8())
+            }
+        }
+        .UInt16 => {
+            for i in 0u64..vals.len() {
+                let x: u64 = want_u64(vals[i].clone(), "UInt16")?
+                if x > 65535u64 { fail Error.TypeMismatch("UInt16 value ${x} out of range") }
+                put_u16_le(mut out, x.to_u16())
+            }
+        }
+        .UInt32 => {
+            for i in 0u64..vals.len() {
+                let x: u64 = want_u64(vals[i].clone(), "UInt32")?
+                if x > 4_294_967_295u64 { fail Error.TypeMismatch("UInt32 value ${x} out of range") }
+                put_u32_le(mut out, x.to_u32())
+            }
+        }
+        .UInt64 => {
+            for i in 0u64..vals.len() { put_u64_le(mut out, want_u64(vals[i].clone(), "UInt64")?) }
+        }
+        .Int8 => {
+            for i in 0u64..vals.len() {
+                let x: i64 = want_i64(vals[i].clone(), "Int8")?
+                if x < -128i64 || x > 127i64 { fail Error.TypeMismatch("Int8 value ${x} out of range") }
+                put_i8(mut out, x.to_i8())
+            }
+        }
+        .Int16 => {
+            for i in 0u64..vals.len() {
+                let x: i64 = want_i64(vals[i].clone(), "Int16")?
+                if x < -32768i64 || x > 32767i64 { fail Error.TypeMismatch("Int16 value ${x} out of range") }
+                put_i16(mut out, x.to_i16())
+            }
+        }
+        .Int32 => {
+            for i in 0u64..vals.len() {
+                let x: i64 = want_i64(vals[i].clone(), "Int32")?
+                if x < -2_147_483_648i64 || x > 2_147_483_647i64 { fail Error.TypeMismatch("Int32 value ${x} out of range") }
+                put_i32(mut out, x.to_i32())
+            }
+        }
+        .Int64 => {
+            for i in 0u64..vals.len() { put_i64(mut out, want_i64(vals[i].clone(), "Int64")?) }
+        }
+        .Float32 => {
+            for i in 0u64..vals.len() { put_f32(mut out, want_f64(vals[i].clone(), "Float32")?.to_f32()) }
+        }
+        .Float64 => {
+            for i in 0u64..vals.len() { put_f64(mut out, want_f64(vals[i].clone(), "Float64")?) }
+        }
+        .Bool => {
+            for i in 0u64..vals.len() {
+                let b: bool = want_bool(vals[i].clone(), "Bool")?
+                put_u8(mut out, if b { 1u8 } else { 0u8 })
+            }
+        }
+        .String => {
+            for i in 0u64..vals.len() {
+                let bytes: Vec<u8> = want_bytes(vals[i].clone(), "String")?
+                put_bytes_str(mut out, bytes.view_of())
+            }
+        }
+        .FixedString { width } => {
+            for i in 0u64..vals.len() {
+                let bytes: Vec<u8> = want_bytes(vals[i].clone(), "FixedString")?
+                if bytes.len() > width {
+                    fail Error.TypeMismatch("FixedString(${width}) value is ${bytes.len()} bytes")
+                }
+                out.push_bytes(bytes.view_of())
+                for _ in bytes.len()..width { put_u8(mut out, 0u8) }
+            }
+        }
+        .Date => {
+            for i in 0u64..vals.len() {
+                let v: Value = vals[i].clone()
+                let days: i32 = match v {
+                    .Date(d) => d,
+                    .UInt(x) => x.to_i32(),
+                    .Int(x) => x.to_i32(),
+                    _ => fail Error.TypeMismatch("expected Date for Date"),
+                }
+                if days < 0i32 || days > 65535i32 { fail Error.TypeMismatch("Date value ${days} out of range") }
+                put_u16_le(mut out, days.to_u16())
+            }
+        }
+        .Date32 => {
+            for i in 0u64..vals.len() {
+                let v: Value = vals[i].clone()
+                let days: i32 = match v {
+                    .Date(d) => d,
+                    .UInt(x) => x.to_i32(),
+                    .Int(x) => x.to_i32(),
+                    _ => fail Error.TypeMismatch("expected Date for Date32"),
+                }
+                put_i32(mut out, days)
+            }
+        }
+        .DateTime => {
+            for i in 0u64..vals.len() {
+                let secs: i64 = match vals[i].clone() {
+                    .DateTime(x) => x,
+                    .UInt(x) => x.to_i64(),
+                    .Int(x) => x,
+                    _ => fail Error.TypeMismatch("expected DateTime for DateTime"),
+                }
+                if secs < 0i64 || secs > 4_294_967_295i64 { fail Error.TypeMismatch("DateTime value ${secs} out of range") }
+                put_u32_le(mut out, secs.to_u32())
+            }
+        }
+        .DateTime64 { scale } => {
+            let mult: i64 = pow10(scale)
+            for i in 0u64..vals.len() {
+                let ticks: i64 = match vals[i].clone() {
+                    .DateTime64(x) => x,
+                    .DateTime(x) => x * mult,
+                    .Int(x) => x,
+                    .UInt(x) => x.to_i64(),
+                    _ => fail Error.TypeMismatch("expected DateTime64 for DateTime64"),
+                }
+                put_i64(mut out, ticks)
+            }
+        }
+        .Uuid => {
+            for i in 0u64..vals.len() {
+                let bytes: [u8; 16] = match vals[i].clone() {
+                    .Uuid(b) => b,
+                    .Str(s) => parse_uuid(s) ?? fail Error.TypeMismatch("invalid UUID string '${s}'"),
+                    _ => fail Error.TypeMismatch("expected UUID for UUID column"),
+                }
+                let hi: u64 = std.bytes.load_u64_be(bytes[0u64..8u64], 0u64)
+                let lo: u64 = std.bytes.load_u64_be(bytes[8u64..16u64], 0u64)
+                put_u64_le(mut out, hi)
+                put_u64_le(mut out, lo)
+            }
+        }
+        .IPv4 => {
+            for i in 0u64..vals.len() {
+                let v: u32 = match vals[i].clone() {
+                    .UInt(x) => x.to_u32(),
+                    .Int(x) => x.to_u32(),
+                    .Str(s) => parse_dotted_ipv4(s) ?? fail Error.TypeMismatch("invalid IPv4 address '${s}'"),
+                    _ => fail Error.TypeMismatch("expected IPv4 value"),
+                }
+                put_u32_le(mut out, v)
+            }
+        }
+        .IPv6 => {
+            for i in 0u64..vals.len() {
+                let bytes: Vec<u8> = want_bytes(vals[i].clone(), "IPv6")?
+                if bytes.len() > 16u64 { fail Error.TypeMismatch("IPv6 value is ${bytes.len()} bytes") }
+                out.push_bytes(bytes.view_of())
+                for _ in bytes.len()..16u64 { put_u8(mut out, 0u8) }
+            }
+        }
+        .Enum8 { pairs: mapping } => {
+            for i in 0u64..vals.len() {
+                put_i8(mut out, enum8_code(mapping.view_of(), vals[i].clone(), "Enum8")?)
+            }
+        }
+        .Enum16 { pairs: mapping } => {
+            for i in 0u64..vals.len() {
+                put_i16(mut out, enum16_code(mapping.view_of(), vals[i].clone(), "Enum16")?)
+            }
+        }
+        .Nullable { inner: inner_box } => {
+            let inner: TypeSpec = inner_box.view().to_owned()
+            let nulls: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len())
+            let fill: Vec<Value> = Vec.with_capacity<Value>(vals.len())
+            for i in 0u64..vals.len() {
+                let v: Value = vals[i].clone()
+                if v is Value.Null {
+                    nulls.push_byte(1u8)
+                    fill.push(default_value(inner))
+                } else {
+                    nulls.push_byte(0u8)
+                    fill.push(v)
+                }
+            }
+            out.push_bytes(nulls.view_of())
+            encode_column(mut out, inner, fill.view_of())?
+        }
+        .Array { inner: inner_box } => {
+            let inner: TypeSpec = inner_box.view().to_owned()
+            let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+            let flat: Vec<Value> = Vec.new<Value>()
+            let total: u64 = 0u64
+            for i in 0u64..vals.len() {
+                let items: Vec<Value> = match vals[i].clone() {
+                    .Array(xs) => xs,
+                    .Null => [],
+                    _ => fail Error.TypeMismatch("expected Array for Array column"),
+                }
+                total += items.len()
+                offsets.push_u64_le(total)
+                for i in 0u64..items.len() { flat.push(items[i].clone()) }
+            }
+            out.push_bytes(offsets.view_of())
+            encode_column(mut out, inner, flat.view_of())?
+        }
+        .Tuple { items: types } => {
+            let ncols: u64 = types.len()
+            for j in 0u64..ncols {
+                let col: Vec<Value> = Vec.with_capacity<Value>(vals.len())
+                for i in 0u64..vals.len() {
+                    match vals[i].clone() {
+                        .Tuple(items) => {
+                            if items.len() != ncols {
+                                fail Error.TypeMismatch("Tuple value has ${items.len()} fields, expected ${ncols}")
+                            }
+                            col.push(items[j].clone())
+                        }
+                        _ => fail Error.TypeMismatch("expected Tuple for Tuple column"),
+                    }
+                }
+                let spec_j: TypeSpec = types[j].clone()
+                encode_column(mut out, spec_j, col.view_of())?
+            }
+        }
+        .Map { key: key_box, value: val_box } => {
+            let key_spec: TypeSpec = key_box.view().to_owned()
+            let val_spec: TypeSpec = val_box.view().to_owned()
+            let offsets: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+            let keys: Vec<Value> = Vec.new<Value>()
+            let map_vals: Vec<Value> = Vec.new<Value>()
+            let total: u64 = 0u64
+            for i in 0u64..vals.len() {
+                let entries: Vec<(Value, Value)> = match vals[i].clone() {
+                    .Map(xs) => xs,
+                    .Null => [],
+                    _ => fail Error.TypeMismatch("expected Map for Map column"),
+                }
+                total += entries.len()
+                offsets.push_u64_le(total)
+                for j in 0u64..entries.len() {
+                    keys.push(entries[j].0.clone())
+                    map_vals.push(entries[j].1.clone())
+                }
+            }
+            out.push_bytes(offsets.view_of())
+            encode_column(mut out, key_spec, keys.view_of())?
+            encode_column(mut out, val_spec, map_vals.view_of())?
+        }
+        .LowCardinality { inner: inner_box } => {
+            encode_low_cardinality(mut out, inner_box.view().to_owned(), vals)?
+        }
+    }
+}
+
+priv fn values_equal(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is Value.Null,
+        .UInt(x) => match b { .UInt(y) => x == y, .Int(y) => y >= 0i64 && x == y.to_u64(), _ => false },
+        .Int(x) => match b { .Int(y) => x == y, .UInt(y) => x >= 0i64 && y == x.to_u64(), _ => false },
+        .Float(x) => match b { .Float(y) => x.to_bits() == y.to_bits(), _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Str(x) => match b {
+            .Str(y) => x == y,
+            .Bytes(y) => {
+                let xb: [u8] = x
+                std.bytes.eq(xb, y.view_of())
+            },
+            _ => false,
+        },
+        .Bytes(x) => match b { .Bytes(y) => std.bytes.eq(x.view_of(), y.view_of()), .Str(y) => std.bytes.eq(x.view_of(), std.bytes.of_str(y).view_of()), _ => false },
+        .Date(x) => match b { .Date(y) => x == y, _ => false },
+        .DateTime(x) => match b { .DateTime(y) => x == y, _ => false },
+        .DateTime64(x) => match b { .DateTime64(y) => x == y, _ => false },
+        .Uuid(x) => match b {
+            .Uuid(y) => {
+                let same: bool = for i in 0u64..16u64 {
+                    if x[i] != y[i] { break false }
+                } else { true }
+                same
+            },
+            _ => false,
+        },
+        .Array(xs) => match b {
+            .Array(ys) => if xs.len() != ys.len() { false } else {
+                for i in 0u64..xs.len() {
+                    if !values_equal(xs[i].clone(), ys[i].clone()) { break false }
+                } else { true }
+            },
+            _ => false,
+        },
+        .Tuple(xs) => match b {
+            .Tuple(ys) => if xs.len() != ys.len() { false } else {
+                for i in 0u64..xs.len() {
+                    if !values_equal(xs[i].clone(), ys[i].clone()) { break false }
+                } else { true }
+            },
+            _ => false,
+        },
+        .Map(xs) => match b {
+            .Map(ys) => if xs.len() != ys.len() { false } else {
+                for i in 0u64..xs.len() {
+                    if !values_equal(xs[i].0.clone(), ys[i].0.clone()) { break false }
+                    if !values_equal(xs[i].1.clone(), ys[i].1.clone()) { break false }
+                } else { true }
+            },
+            _ => false,
+        },
+    }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool { values_equal(a, b) }
+}
+
+priv fn encode_lc_keys(mut out: std.bytes.Bytes, key_type: u64, keys: [u64]) {
+    if key_type == 0u64 {
+        for i in 0u64..keys.len() { put_u8(mut out, keys[i].to_u8()) }
+    } else if key_type == 1u64 {
+        for i in 0u64..keys.len() { put_u16_le(mut out, keys[i].to_u16()) }
+    } else if key_type == 2u64 {
+        for i in 0u64..keys.len() { put_u32_le(mut out, keys[i].to_u32()) }
+    } else {
+        for i in 0u64..keys.len() { put_u64_le(mut out, keys[i]) }
+    }
+}
+
+priv fn lc_key_type(max_key: u64) -> u64 {
+    if max_key <= 255u64 { 0u64 }
+    else if max_key <= 65535u64 { 1u64 }
+    else if max_key <= 4_294_967_295u64 { 2u64 }
+    else { 3u64 }
+}
+
+priv fn encode_low_cardinality(mut out: std.bytes.Bytes, inner: TypeSpec, vals: [Value]) fails { Error } {
+    let n: u64 = vals.len()
+    let nullable: bool = inner is .Nullable { .. }
+    let dict: Vec<Value> = Vec.new<Value>()
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    if nullable {
+        let value_spec: TypeSpec = if inner is .Nullable { inner: box } {
+            box.view().to_owned()
+        } else {
+            inner.clone()
+        }
+        for i in 0u64..n {
+            let v: Value = vals[i].clone()
+            if v is Value.Null {
+                keys.push(0u64)
+            } else {
+                let idx: Option<u64> = find_value(dict.view_of(), v)
+                if idx is .Some(found) {
+                    keys.push(found + 1u64)
+                } else {
+                    let new_idx: u64 = dict.len()
+                    dict.push(v)
+                    keys.push(new_idx + 1u64)
+                }
+            }
+        }
+        let index_size: u64 = dict.len() + 1u64
+        let key_type: u64 = lc_key_type(max_key_for(keys.view_of()))
+        put_u64_le(mut out, LC_VERSION)
+        put_u64_le(mut out, LC_FLAGS | key_type)
+        put_u64_le(mut out, index_size)
+        // Dictionary slot 0 is the null placeholder (default value of the inner type).
+        let wire_dict: Vec<Value> = Vec.with_capacity<Value>(index_size)
+        wire_dict.push(default_value(value_spec))
+        for i in 0u64..dict.len() { wire_dict.push(dict[i].clone()) }
+        encode_column(mut out, value_spec, wire_dict.view_of())?
+        put_u64_le(mut out, n)
+        encode_lc_keys(mut out, key_type, keys.view_of())
+    } else {
+        for i in 0u64..n {
+            let v: Value = vals[i].clone()
+            let idx: Option<u64> = find_value(dict.view_of(), v)
+            if idx is .Some(found) {
+                keys.push(found)
+            } else {
+                let new_idx: u64 = dict.len()
+                dict.push(v)
+                keys.push(new_idx)
+            }
+        }
+        let index_size: u64 = dict.len()
+        let key_type: u64 = lc_key_type(max_key_for(keys.view_of()))
+        put_u64_le(mut out, LC_VERSION)
+        put_u64_le(mut out, LC_FLAGS | key_type)
+        put_u64_le(mut out, index_size)
+        encode_column(mut out, inner, dict.view_of())?
+        put_u64_le(mut out, n)
+        encode_lc_keys(mut out, key_type, keys.view_of())
+    }
+}
+
+priv fn find_value(dict: [Value], v: Value) -> Option<u64> {
+    for i in 0u64..dict.len() {
+        if values_equal(dict[i], v) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn max_key_for(keys: [u64]) -> u64 {
+    let m: u64 = 0u64
+    for k in keys { if k > m { m = k } }
+    m
+}

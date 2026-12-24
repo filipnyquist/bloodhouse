@@ -1,0 +1,808 @@
+/// ClickHouse native protocol connection: handshake, queries, inserts and packet framing.
+namespace clickhouse
+
+priv const MAX_FIELD_BYTES: u64 = 1_073_741_824u64
+priv const READ_BUFFER_LIMIT: u64 = 65_536u64
+
+/// Server identification returned in the handshake.
+@derive(Eq, Show)
+pub struct ServerInfo {
+    pub name: str = "",
+    pub version_major: u64 = 0u64,
+    pub version_minor: u64 = 0u64,
+    pub version_patch: u64 = 0u64,
+    pub revision: u64 = 0u64,
+    pub timezone: str = "",
+    pub display_name: str = "",
+}
+
+/// Accumulated query execution progress.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub rows: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub total_rows: u64 = 0u64,
+    pub written_rows: u64 = 0u64,
+    pub written_bytes: u64 = 0u64,
+}
+
+/// Server `ProfileInfo` packet values.
+@derive(Copy, Eq, Show)
+pub struct ProfileInfo {
+    pub rows: u64 = 0u64,
+    pub blocks: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub applied_limit: bool = false,
+    pub rows_before_limit: u64 = 0u64,
+    pub calculated_rows_before_limit: bool = false,
+}
+
+/// Complete result of one query: header metadata, decoded data blocks, and statistics.
+pub struct QueryResult {
+    pub columns: Vec<ColumnInfo>,
+    pub blocks: Vec<Block>,
+    pub progress: Progress,
+    pub profile: ProfileInfo,
+}
+
+/// Total decoded rows across all blocks.
+pub fn QueryResult.rows_len(r: QueryResult) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.blocks.len() { n += r.blocks[i].rows_len() }
+    n
+}
+
+/// Builds all result rows (row-major). For large results prefer iterating [[blocks]].
+pub fn QueryResult.rows(r: QueryResult) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(r.rows_len())
+    for bi in 0u64..r.blocks.len() {
+        let b: Block = r.blocks[bi]
+        let b_rows: u64 = b.rows_len()
+        for ri in 0u64..b_rows {
+            if b.row(ri) is .Some(row) { out.push(row) }
+        }
+    }
+    out
+}
+
+/// Position of column `name` in the result header, if present.
+pub fn QueryResult.column_index(r: QueryResult, name: str) -> Option<u64> {
+    for i in 0u64..r.columns.len() {
+        if r.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Linear ClickHouse native-protocol connection.
+pub linear struct Conn {
+    priv transport: Transport,
+    priv rx: std.bytes.Bytes,
+    priv pos: u64,
+    priv tx: std.bytes.Bytes,
+    priv timeout_ms: u64,
+    priv insert_block_rows: u64,
+    priv base_settings: Vec<Setting>,
+    priv closed: bool,
+    pub server: ServerInfo,
+    pub revision: u64,
+}
+
+/// True once the connection hit an unrecoverable I/O, protocol, or server failure.
+pub fn Conn.is_closed(c: Conn) -> bool { c.closed }
+
+/// The effective negotiated protocol revision.
+pub fn Conn.revision_of(c: Conn) -> u64 { c.revision }
+
+// ── Buffered reading ────────────────────────────────────────────────────────
+
+priv fn conn_compact(mut c: Conn) {
+    if c.pos == 0u64 { return }
+    let len: u64 = c.rx.len()
+    if c.pos >= len {
+        c.rx.clear()
+        c.pos = 0u64
+        return
+    }
+    if c.pos >= READ_BUFFER_LIMIT {
+        let rem: u64 = len - c.pos
+        c.rx.copy_within(0u64, c.pos, rem)
+        c.rx.truncate(rem)
+        c.pos = 0u64
+    }
+}
+
+priv fn conn_need(mut c: Conn, n: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if n > MAX_FIELD_BYTES {
+        fail Error.Protocol("field exceeds maximum size: ${n} bytes")
+    }
+    while c.rx.len() - c.pos < n {
+        if c.closed { fail Error.Closed }
+        conn_compact(mut c)
+        let have: u64 = c.rx.len() - c.pos
+        let want: u64 = n - have
+        let deadline: u64 = compute_deadline_ns(c.timeout_ms)
+        let got: u64 = transport_read_some_deadline(mut c.transport, mut c.rx, want, deadline, "timed out reading from ClickHouse server")?
+        if got == 0u64 {
+            c.closed = true
+            fail Error.Io("unexpected EOF from ClickHouse server")
+        }
+    }
+}
+
+priv fn read_u8(mut c: Conn) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 1u64)?
+    let v: u8 = c.rx.byte(c.pos)
+    c.pos += 1u64
+    v
+}
+
+priv fn read_bytes_vec(mut c: Conn, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if n == 0u64 { return [] }
+    conn_need(mut c, n)?
+    let out: Vec<u8> = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + n)
+        std.slice.to_vec(view)
+    }
+    c.pos += n
+    out
+}
+
+priv fn read_u16(mut c: Conn) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 2u64)?
+    let v: u16 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 2u64)
+        std.bytes.load_u16_le(view, 0u64)
+    }
+    c.pos += 2u64
+    v
+}
+
+priv fn read_u32(mut c: Conn) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 4u64)?
+    let v: u32 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 4u64)
+        std.bytes.load_u32_le(view, 0u64)
+    }
+    c.pos += 4u64
+    v
+}
+
+priv fn read_u64(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 8u64)?
+    let v: u64 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 8u64)
+        std.bytes.load_u64_le(view, 0u64)
+    }
+    c.pos += 8u64
+    v
+}
+
+priv fn read_i16(mut c: Conn) -> i16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 2u64)?
+    let v: i16 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 2u64)
+        std.bytes.load_i16_le(view, 0u64)
+    }
+    c.pos += 2u64
+    v
+}
+
+priv fn read_i32(mut c: Conn) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 4u64)?
+    let v: i32 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 4u64)
+        std.bytes.load_i32_le(view, 0u64)
+    }
+    c.pos += 4u64
+    v
+}
+
+priv fn read_i64(mut c: Conn) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_need(mut c, 8u64)?
+    let v: i64 = {
+        let view: [u8] = c.rx.view_range(c.pos, c.pos + 8u64)
+        std.bytes.load_i64_le(view, 0u64)
+    }
+    c.pos += 8u64
+    v
+}
+
+priv fn read_f32(mut c: Conn) -> f32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    std.f32.from_bits(read_u32(mut c)?)
+}
+
+priv fn read_f64(mut c: Conn) -> f64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    std.f64.from_bits(read_u64(mut c)?)
+}
+
+priv fn read_varint(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let result: u64 = 0u64
+    let shift: u8 = 0u8
+    while true {
+        let b: u8 = read_u8(mut c)?
+        let low: u64 = (b & 127u8).to_u64()
+        if shift == 63u8 && low > 1u64 {
+            fail Error.Protocol("varint overflows u64")
+        }
+        result = result | (low << shift)
+        if b < 128u8 { break }
+        if shift > 56u8 { fail Error.Protocol("varint is too long") }
+        shift += 7u8
+    }
+    result
+}
+
+priv fn read_str(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let n: u64 = read_varint(mut c)?
+    if n > MAX_FIELD_BYTES { fail Error.Protocol("string field too large: ${n} bytes") }
+    let bytes: Vec<u8> = read_bytes_vec(mut c, n)?
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        _ => fail Error.Protocol("server sent invalid UTF-8 in a protocol string"),
+    }
+}
+
+// ── Buffered writing ────────────────────────────────────────────────────────
+
+priv fn conn_flush(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    if c.tx.len() == 0u64 { return }
+    let deadline: u64 = compute_deadline_ns(c.timeout_ms)
+    let data: [u8] = c.tx.view_of()
+    transport_write_all_deadline(mut c.transport, data, deadline, "timed out writing to ClickHouse server")?
+    c.tx.clear()
+}
+
+// ── Server packets ──────────────────────────────────────────────────────────
+
+priv fn read_exception(mut c: Conn) -> ServerError needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let code: i32 = read_i32(mut c)?
+    let name: str = read_str(mut c)?
+    let message: str = read_str(mut c)?
+    let stack_trace: str = read_str(mut c)?
+    let has_nested: bool = read_u8(mut c)? != 0u8
+    let nested: Vec<ServerError> = []
+    if has_nested {
+        nested.push(read_exception(mut c)?)
+    }
+    ServerError { code, name, message, stack_trace, nested }
+}
+
+priv fn read_progress(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Progress = Progress {}
+    p.rows = read_varint(mut c)?
+    p.bytes = read_varint(mut c)?
+    if c.revision >= REV_TOTAL_ROWS_IN_PROGRESS {
+        p.total_rows = read_varint(mut c)?
+    }
+    if c.revision >= REV_CLIENT_WRITE_INFO {
+        p.written_rows = read_varint(mut c)?
+        p.written_bytes = read_varint(mut c)?
+    }
+    p
+}
+
+priv fn read_profile_info(mut c: Conn) -> ProfileInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: ProfileInfo = ProfileInfo {}
+    p.rows = read_varint(mut c)?
+    p.blocks = read_varint(mut c)?
+    p.bytes = read_varint(mut c)?
+    p.applied_limit = read_u8(mut c)? != 0u8
+    p.rows_before_limit = read_varint(mut c)?
+    p.calculated_rows_before_limit = read_u8(mut c)? != 0u8
+    p
+}
+
+priv enum Packet {
+    Data(Block),
+    Exception(ServerError),
+    Progress(Progress),
+    ProfileInfo(ProfileInfo),
+    ProfileEvents(Block),
+    EndOfStream,
+    Pong,
+    Log(Block),
+    Totals(Block),
+    Extremes(Block),
+    Ignored,
+}
+
+priv fn read_packet(mut c: Conn) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kind: u64 = read_varint(mut c)?
+    if kind == SERVER_DATA {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        return .Data(read_block(mut c)?)
+    }
+    if kind == SERVER_EXCEPTION {
+        return .Exception(read_exception(mut c)?)
+    }
+    if kind == SERVER_PROGRESS {
+        return .Progress(read_progress(mut c)?)
+    }
+    if kind == SERVER_PONG { return .Pong }
+    if kind == SERVER_END_OF_STREAM { return .EndOfStream }
+    if kind == SERVER_PROFILE_INFO {
+        return .ProfileInfo(read_profile_info(mut c)?)
+    }
+    if kind == SERVER_LOG {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        return .Log(read_block(mut c)?)
+    }
+    if kind == SERVER_PROFILE_EVENTS {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        return .ProfileEvents(read_block(mut c)?)
+    }
+    if kind == SERVER_TOTALS {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        return .Totals(read_block(mut c)?)
+    }
+    if kind == SERVER_EXTREMES {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        return .Extremes(read_block(mut c)?)
+    }
+    if kind == SERVER_TABLE_COLUMNS {
+        let _a: str = read_str(mut c)?
+        let _b: str = read_str(mut c)?
+        return .Ignored
+    }
+    if kind == SERVER_PART_UUIDS || kind == SERVER_READ_TASK_REQUEST {
+        if c.revision >= REV_TEMPORARY_TABLES { let _ = read_str(mut c)? }
+        let _ = read_block(mut c)?
+        return .Ignored
+    }
+    if kind == SERVER_TABLES_STATUS_RESPONSE {
+        fail Error.Protocol("unexpected TablesStatusResponse packet")
+    }
+    if kind == SERVER_HELLO {
+        fail Error.Protocol("unexpected ServerHello packet after handshake")
+    }
+    if kind == SERVER_TIMEZONE_UPDATE {
+        let _ = read_str(mut c)?
+        return .Ignored
+    }
+    fail Error.Protocol("unknown server packet type ${kind}")
+}
+
+// ── Handshake ───────────────────────────────────────────────────────────────
+
+priv fn write_client_info(mut c: Conn) -> () {
+    put_u8(mut c.tx, 1u8) // query_kind = INITIAL_QUERY
+    put_str(mut c.tx, "") // initial_user
+    put_str(mut c.tx, "") // initial_query_id
+    put_str(mut c.tx, "0.0.0.0:0") // initial_address
+    if c.revision >= REV_INITIAL_QUERY_START_TIME {
+        put_u64_le(mut c.tx, 0u64) // initial_query_start_time_microseconds
+    }
+    put_u8(mut c.tx, 1u8) // interface = TCP
+    put_str(mut c.tx, "") // os_user
+    put_str(mut c.tx, "") // client_hostname
+    put_str(mut c.tx, CLIENT_NAME)
+    put_varint(mut c.tx, CLIENT_VERSION_MAJOR)
+    put_varint(mut c.tx, CLIENT_VERSION_MINOR)
+    put_varint(mut c.tx, CLIENT_REVISION)
+    if c.revision >= REV_QUOTA_KEY_IN_CLIENT_INFO {
+        put_str(mut c.tx, "") // quota_key
+    }
+    if c.revision >= REV_DISTRIBUTED_DEPTH {
+        put_varint(mut c.tx, 0u64) // distributed_depth
+    }
+    if c.revision >= REV_VERSION_PATCH {
+        put_varint(mut c.tx, CLIENT_VERSION_PATCH)
+    }
+    if c.revision >= REV_OPENTELEMETRY {
+        put_u8(mut c.tx, 0u8) // no OpenTelemetry context
+    }
+    if c.revision >= REV_PARALLEL_REPLICAS {
+        put_varint(mut c.tx, 0u64) // collaborate_with_initiator
+        put_varint(mut c.tx, 0u64) // count_participating_replicas
+        put_varint(mut c.tx, 0u64) // number_of_current_replica
+    }
+}
+
+priv fn write_setting_pairs(mut c: Conn, settings: [Setting], flags: u8) {
+    for i in 0u64..settings.len() {
+        put_str(mut c.tx, settings[i].name)
+        put_u8(mut c.tx, flags)
+        put_str(mut c.tx, settings[i].value)
+    }
+}
+
+priv fn write_param_entries(mut c: Conn, params: [QueryParam]) fails { Error } {
+    for i in 0u64..params.len() {
+        let p: QueryParam = params[i]
+        if p.name.len() == 0u64 {
+            fail Error.Config("query parameter name must not be empty")
+        }
+        put_str(mut c.tx, p.name)
+        put_u8(mut c.tx, SETTINGS_FLAG_CUSTOM)
+        put_str(mut c.tx, format_param_value(p.value.clone())?)
+    }
+    put_str(mut c.tx, "")
+}
+
+priv fn send_hello(mut c: Conn, config: Config) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    put_varint(mut c.tx, CLIENT_HELLO)
+    put_str(mut c.tx, CLIENT_NAME)
+    put_varint(mut c.tx, CLIENT_VERSION_MAJOR)
+    put_varint(mut c.tx, CLIENT_VERSION_MINOR)
+    put_varint(mut c.tx, CLIENT_REVISION)
+    put_str(mut c.tx, config.database)
+    put_str(mut c.tx, config.user)
+    put_str(mut c.tx, config.password)
+    conn_flush(mut c)?
+}
+
+priv fn recv_hello(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kind: u64 = read_varint(mut c)?
+    if kind == SERVER_EXCEPTION {
+        let err: ServerError = read_exception(mut c)?
+        fail Error.Server(err)
+    }
+    if kind != SERVER_HELLO {
+        fail Error.Protocol("expected ServerHello, got packet ${kind}")
+    }
+    let info: ServerInfo = ServerInfo {}
+    info.name = read_str(mut c)?
+    info.version_major = read_varint(mut c)?
+    info.version_minor = read_varint(mut c)?
+    let server_rev: u64 = read_varint(mut c)?
+    info.revision = server_rev
+    let used: u64 = std.num.min<u64>(CLIENT_REVISION, server_rev)
+    if used >= REV_SERVER_TIMEZONE { info.timezone = read_str(mut c)? }
+    if used >= REV_SERVER_DISPLAY_NAME { info.display_name = read_str(mut c)? }
+    if used >= REV_VERSION_PATCH { info.version_patch = read_varint(mut c)? }
+    if used >= 54_461u64 {
+        // PASSWORD_COMPLEXITY_RULES
+        let rules: u64 = read_varint(mut c)?
+        for _ in 0u64..rules {
+            let _orig: str = read_str(mut c)?
+            let _msg: str = read_str(mut c)?
+        }
+    }
+    if used >= 54_462u64 {
+        // INTERSERVER_SECRET_V2 nonce
+        let _nonce: u64 = read_u64(mut c)?
+    }
+    c.server = info
+    c.revision = used
+}
+
+priv fn handshake(mut c: Conn, config: Config) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    send_hello(mut c, config)?
+    recv_hello(mut c)?
+    if c.revision >= REV_ADDENDUM {
+        put_str(mut c.tx, "") // quota_key
+        conn_flush(mut c)?
+    }
+}
+
+priv fn finish_connect(config: Config, move transport: Transport) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let c: Conn = Conn {
+        transport: move transport,
+        rx: std.bytes.Bytes.new(),
+        pos: 0u64,
+        tx: std.bytes.Bytes.new(),
+        timeout_ms: config.connect_timeout_ms,
+        insert_block_rows: config.insert_block_rows,
+        base_settings: config.settings.clone(),
+        closed: false,
+        server: ServerInfo {},
+        revision: CLIENT_REVISION,
+    }
+    let res: Result<(), Error> = try {
+        handshake(mut c, config)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(()) => {
+            c.timeout_ms = config.send_receive_timeout_ms
+            c
+        }
+        .Err(e) => {
+            let Conn { transport: tr, closed: _, .. } = move c
+            transport_close(move tr, true)
+            fail e
+        }
+    }
+}
+
+/// Dials a ClickHouse server, performing TLS 1.3 (when `config.secure`) and the native handshake.
+/// Uses system trust roots via `std.sys.TlsRoots` for TLS.
+pub fn connect(config: Config) -> Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    validate_config(config)?
+    let deadline: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let tcp: TcpTransport = dial_tcp_deadline(config.host, config.effective_port(), deadline)?
+    if config.secure {
+        let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.system()?) } catch { err => .Err(err) }
+        let roots: tls.TrustStore = match roots_res {
+            .Ok(r) => r,
+            .Err(err) => {
+                tcp.close()
+                fail Error.Tls("failed to load system trust roots: ${std.text.show(err)}")
+            },
+        }
+        return connect_secure_finish(config, move tcp, move roots, deadline)?
+    }
+    finish_connect(config, .Plain(move tcp))?
+}
+
+/// Dials a ClickHouse server using `config` and an explicit `tls.TrustStore` for TLS.
+pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+} fails { Error } {
+    validate_config(config)?
+    let deadline: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let tcp: TcpTransport = dial_tcp_deadline(config.host, config.effective_port(), deadline)?
+    if config.secure {
+        return connect_secure_finish(config, move tcp, move roots, deadline)?
+    }
+    finish_connect(config, .Plain(move tcp))?
+}
+
+priv fn connect_secure_finish(config: Config, move tcp: TcpTransport, move roots: tls.TrustStore, deadline: u64) -> Conn needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+} fails { Error } {
+    if roots.len() == 0u64 {
+        tcp.close()
+        fail Error.Tls("TLS trust store is empty")
+    }
+    let server_name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        tls.BadServerName {} => {
+            tcp.close()
+            fail Error.Tls("invalid TLS server name: ${config.host}")
+        },
+    }
+    let tls_t: TlsTransport = upgrade_tls(move tcp, move server_name, move roots, deadline)?
+    finish_connect(config, .Tls(move tls_t))?
+}
+
+/// Closes the connection. Safe to call after any error.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { transport, closed, .. } = move c
+    transport_close(move transport, closed)
+}
+
+// ── Query packet and result loop ────────────────────────────────────────────
+
+priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    put_varint(mut c.tx, CLIENT_QUERY)
+    put_str(mut c.tx, "") // query_id
+    if c.revision >= REV_CLIENT_INFO { write_client_info(mut c) }
+    // Our revision always serializes settings as strings.
+    write_setting_pairs(mut c, c.base_settings.view_of(), 0u8)
+    write_setting_pairs(mut c, settings, 0u8)
+    put_str(mut c.tx, "") // settings terminator
+    if c.revision >= REV_INTERSERVER_SECRET {
+        put_str(mut c.tx, "")
+    }
+    put_varint(mut c.tx, STAGE_COMPLETE)
+    put_varint(mut c.tx, COMPRESSION_DISABLED)
+    put_str(mut c.tx, sql)
+    if c.revision >= REV_PARAMETERS {
+        write_param_entries(mut c, params)?
+    }
+    // Empty external-tables marker.
+    put_varint(mut c.tx, CLIENT_DATA)
+    if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
+    encode_empty_block(mut c.tx, c.revision)?
+    conn_flush(mut c)?
+}
+
+priv fn progress_add(mut p: Progress, d: Progress) {
+    p.rows += d.rows
+    p.bytes += d.bytes
+    p.total_rows += d.total_rows
+    p.written_rows += d.written_rows
+    p.written_bytes += d.written_bytes
+}
+
+priv fn run_query(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) -> QueryResult needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    if c.closed { fail Error.Closed }
+    send_query_packet(mut c, sql, settings, params)?
+    let columns: Vec<ColumnInfo> = []
+    let blocks: Vec<Block> = []
+    let progress: Progress = Progress {}
+    let profile: ProfileInfo = ProfileInfo {}
+    let first_err: Option<ServerError> = .None
+    while true {
+        let pkt: Packet = try { read_packet(mut c)? } catch {
+            err => {
+                if first_err is .Some(se) { c.closed = true; fail Error.Server(se) }
+                fail err
+            }
+        }
+        match pkt {
+            .Data(block) => {
+                if block.columns.len() > 0u64 {
+                    if columns.len() == 0u64 {
+                        for i in 0u64..block.columns.len() {
+                            columns.push(ColumnInfo { name: block.columns[i].name.clone(), type_name: block.columns[i].type_name.clone() })
+                        }
+                    }
+                    if block.rows_len() > 0u64 { blocks.push(block) }
+                }
+            }
+            .Progress(d) => progress_add(mut progress, d),
+            .ProfileInfo(info) => profile = info,
+            .Exception(err) => {
+                if first_err is .None { first_err = .Some(err) }
+            }
+            .EndOfStream => break,
+            .Pong => (),
+            .Log(_) | .ProfileEvents(_) | .Totals(_) | .Extremes(_) | .Ignored => (),
+        }
+    }
+    if first_err is .Some(se) { fail Error.Server(se) }
+    QueryResult { columns, blocks, progress, profile }
+}
+
+/// Runs `sql` and returns its header, decoded blocks, and statistics.
+pub fn Conn.query(mut c: Conn, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_query(mut c, sql, [], [])?
+}
+
+/// Runs `sql` with extra query settings.
+pub fn Conn.query_with_settings(mut c: Conn, sql: str, settings: [Setting]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_query(mut c, sql, settings, [])?
+}
+
+/// Runs `sql` with server-side parameters for `{name:Type}` placeholders.
+pub fn Conn.query_params(mut c: Conn, sql: str, params: [QueryParam]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let extra: [Setting] = []
+    let _ = extra
+    run_query(mut c, sql, [], params)?
+}
+
+/// Runs `sql` with extra settings and server-side parameters.
+pub fn Conn.query_params_with_settings(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_query(mut c, sql, settings, params)?
+}
+
+/// Runs a statement and discards any returned rows (DDL, `INSERT ... SELECT`, etc.).
+pub fn Conn.execute(mut c: Conn, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_query(mut c, sql, [], [])?
+}
+
+/// Sends a `Ping` and waits for `Pong`.
+pub fn Conn.ping(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    put_varint(mut c.tx, CLIENT_PING)
+    conn_flush(mut c)?
+    while true {
+        match read_packet(mut c)? {
+            .Pong => return,
+            .Progress(_) => (),
+            .Log(_) | .ProfileEvents(_) | .Ignored => (),
+            .Exception(se) => fail Error.Server(se),
+            .EndOfStream => return,
+            _ => fail Error.Protocol("unexpected packet in Ping response"),
+        }
+    }
+}
+
+/// Requests cancellation of the running query by sending a `Cancel` packet.
+pub fn Conn.cancel(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    put_varint(mut c.tx, CLIENT_CANCEL)
+    conn_flush(mut c)?
+}
+
+// ── INSERT ──────────────────────────────────────────────────────────────────
+
+priv fn recv_profile_events(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.revision < REV_PROFILE_EVENTS_IN_INSERT { return }
+    while true {
+        match read_packet(mut c)? {
+            .ProfileEvents(_) => return,
+            .Progress(_) | .Log(_) | .Ignored => (),
+            .Exception(se) => fail Error.Server(se),
+            .EndOfStream => return,
+            _ => fail Error.Protocol("unexpected packet while waiting for ProfileEvents"),
+        }
+    }
+}
+
+priv fn recv_insert_sample(mut c: Conn) -> Block needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        match read_packet(mut c)? {
+            .Data(block) => break block,
+            .Progress(_) | .Log(_) | .Ignored => (),
+            .Exception(se) => fail Error.Server(se),
+            _ => fail Error.Protocol("unexpected packet while waiting for INSERT sample block"),
+        }
+    }
+}
+
+priv fn recv_insert_end(mut c: Conn) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let first_err: Option<ServerError> = .None
+    while true {
+        let pkt: Packet = try { read_packet(mut c)? } catch {
+            err => {
+                if first_err is .Some(se) { c.closed = true; fail Error.Server(se) }
+                fail err
+            }
+        }
+        match pkt {
+            .EndOfStream => break,
+            .Exception(se) => if first_err is .None { first_err = .Some(se) },
+            .Progress(_) | .ProfileInfo(_) | .ProfileEvents(_) | .Log(_) | .Ignored => (),
+            _ => fail Error.Protocol("unexpected packet while finishing INSERT"),
+        }
+    }
+    if first_err is .Some(se) { fail Error.Server(se) }
+}
+
+priv fn insert_internal(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam], rows: Vec<Vec<Value>>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    if c.closed { fail Error.Closed }
+    send_query_packet(mut c, sql, settings, params)?
+    let sample: Block = recv_insert_sample(mut c)?
+    let ncols: u64 = sample.columns.len()
+    if ncols == 0u64 {
+        fail Error.Protocol("INSERT query did not return a sample block")
+    }
+    let total_rows: u64 = rows.len()
+    let specs: Vec<TypeSpec> = Vec.with_capacity<TypeSpec>(ncols)
+    for ci in 0u64..ncols {
+        specs.push(parse_type_name(sample.columns[ci].type_name)?)
+    }
+    let chunk_size: u64 = if c.insert_block_rows == 0u64 { 1u64 } else { c.insert_block_rows }
+    let start: u64 = 0u64
+    while start < total_rows {
+        let end: u64 = std.num.min<u64>(start + chunk_size, total_rows)
+        let chunk_rows: u64 = end - start
+        let cols: Vec<Column> = Vec.with_capacity<Column>(ncols)
+        for ci in 0u64..ncols {
+            let data: Vec<Value> = Vec.with_capacity<Value>(chunk_rows)
+            for ri in start..end {
+                if rows[ri].len() != ncols {
+                    fail Error.TypeMismatch("row has ${rows[ri].len()} values, expected ${ncols}")
+                }
+                data.push(rows[ri][ci].clone())
+            }
+            cols.push(Column {
+                name: sample.columns[ci].name.clone(),
+                type_name: sample.columns[ci].type_name.clone(),
+                data,
+            })
+        }
+        let block: Block = Block { columns: cols }
+        put_varint(mut c.tx, CLIENT_DATA)
+        if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
+        encode_block(mut c.tx, c.revision, block)?
+        conn_flush(mut c)?
+        recv_profile_events(mut c)?
+        start = end
+    }
+    // Empty block terminates the data stream.
+    put_varint(mut c.tx, CLIENT_DATA)
+    if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
+    encode_empty_block(mut c.tx, c.revision)?
+    conn_flush(mut c)?
+    recv_profile_events(mut c)?
+    recv_insert_end(mut c)?
+    total_rows
+}
+
+/// Inserts `rows` (row-major values matching the server's sample block) using the native
+/// protocol after sending `sql` (for example `INSERT INTO events (id, name) VALUES`).
+pub fn Conn.insert_rows(mut c: Conn, sql: str, rows: Vec<Vec<Value>>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    insert_internal(mut c, sql, [], [], rows)?
+}
+
+/// Inserts `rows` with server-side parameters in `sql`.
+pub fn Conn.insert_rows_params(mut c: Conn, sql: str, params: [QueryParam], rows: Vec<Vec<Value>>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    insert_internal(mut c, sql, [], params, rows)?
+}

@@ -1,0 +1,101 @@
+/// ClickHouse native protocol constants and uncompressed encoding helpers.
+namespace clickhouse
+
+/// Client packet types.
+pub const CLIENT_HELLO: u64 = 0u64
+pub const CLIENT_QUERY: u64 = 1u64
+pub const CLIENT_DATA: u64 = 2u64
+pub const CLIENT_CANCEL: u64 = 3u64
+pub const CLIENT_PING: u64 = 4u64
+
+/// Server packet types.
+pub const SERVER_HELLO: u64 = 0u64
+pub const SERVER_DATA: u64 = 1u64
+pub const SERVER_EXCEPTION: u64 = 2u64
+pub const SERVER_PROGRESS: u64 = 3u64
+pub const SERVER_PONG: u64 = 4u64
+pub const SERVER_END_OF_STREAM: u64 = 5u64
+pub const SERVER_PROFILE_INFO: u64 = 6u64
+pub const SERVER_TOTALS: u64 = 7u64
+pub const SERVER_EXTREMES: u64 = 8u64
+pub const SERVER_TABLES_STATUS_RESPONSE: u64 = 9u64
+pub const SERVER_LOG: u64 = 10u64
+pub const SERVER_TABLE_COLUMNS: u64 = 11u64
+pub const SERVER_PART_UUIDS: u64 = 12u64
+pub const SERVER_READ_TASK_REQUEST: u64 = 13u64
+pub const SERVER_PROFILE_EVENTS: u64 = 14u64
+pub const SERVER_TIMEZONE_UPDATE: u64 = 17u64
+
+/// Protocol revision constants. The client advertises [[CLIENT_REVISION]]; the effective
+/// revision is the minimum of that and the server's.
+pub const CLIENT_NAME: str = "Blood"
+pub const CLIENT_VERSION_MAJOR: u64 = 1u64
+pub const CLIENT_VERSION_MINOR: u64 = 0u64
+pub const CLIENT_VERSION_PATCH: u64 = 0u64
+/// Revision 54459 includes settings-as-strings, interserver secret, opentelemetry, block info,
+/// query parameters, custom-serialization byte, addendum, and profile events during INSERT.
+pub const CLIENT_REVISION: u64 = 54_459u64
+
+pub const REV_TEMPORARY_TABLES: u64 = 50_264u64
+pub const REV_TOTAL_ROWS_IN_PROGRESS: u64 = 51_554u64
+pub const REV_BLOCK_INFO: u64 = 51_903u64
+pub const REV_CLIENT_INFO: u64 = 54_032u64
+pub const REV_SERVER_TIMEZONE: u64 = 54_058u64
+pub const REV_QUOTA_KEY_IN_CLIENT_INFO: u64 = 54_060u64
+pub const REV_SERVER_DISPLAY_NAME: u64 = 54_372u64
+pub const REV_VERSION_PATCH: u64 = 54_401u64
+pub const REV_CLIENT_WRITE_INFO: u64 = 54_420u64
+pub const REV_SETTINGS_AS_STRINGS: u64 = 54_429u64
+pub const REV_INTERSERVER_SECRET: u64 = 54_441u64
+pub const REV_OPENTELEMETRY: u64 = 54_442u64
+pub const REV_DISTRIBUTED_DEPTH: u64 = 54_448u64
+pub const REV_INITIAL_QUERY_START_TIME: u64 = 54_449u64
+pub const REV_INCREMENTAL_PROFILE_EVENTS: u64 = 54_451u64
+pub const REV_PARALLEL_REPLICAS: u64 = 54_453u64
+pub const REV_CUSTOM_SERIALIZATION: u64 = 54_454u64
+pub const REV_PROFILE_EVENTS_IN_INSERT: u64 = 54_456u64
+pub const REV_ADDENDUM: u64 = 54_458u64
+pub const REV_PARAMETERS: u64 = 54_459u64
+
+/// `QueryProcessingStage.COMPLETE`.
+pub const STAGE_COMPLETE: u64 = 2u64
+
+/// Protocol compression flag (`Compression.DISABLED`).
+pub const COMPRESSION_DISABLED: u64 = 0u64
+
+/// `SettingsFlags` byte values.
+pub const SETTINGS_FLAG_IMPORTANT: u8 = 1u8
+pub const SETTINGS_FLAG_CUSTOM: u8 = 2u8
+
+/// Appends `v` as an unsigned LEB128 varint.
+pub fn put_varint(mut b: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 128u64 {
+        b.push_byte((x & 127u64).to_u8() | 128u8)
+        x = x >> 7u64
+    }
+    b.push_byte(x.to_u8())
+}
+
+/// Appends `s` as a ClickHouse `String` (varint byte length + UTF-8 bytes).
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    put_varint(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Appends raw bytes as a ClickHouse `String`.
+pub fn put_bytes_str(mut b: std.bytes.Bytes, data: [u8]) {
+    put_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+pub fn put_u8(mut b: std.bytes.Bytes, v: u8) { b.push_byte(v) }
+pub fn put_u16_le(mut b: std.bytes.Bytes, v: u16) { b.push_u16_le(v) }
+pub fn put_u32_le(mut b: std.bytes.Bytes, v: u32) { b.push_u32_le(v) }
+pub fn put_u64_le(mut b: std.bytes.Bytes, v: u64) { b.push_u64_le(v) }
+pub fn put_i8(mut b: std.bytes.Bytes, v: i8) { b.push_byte(v.to_u8()) }
+pub fn put_i16(mut b: std.bytes.Bytes, v: i16) { b.push_u16_le(v.to_u16()) }
+pub fn put_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.to_u32()) }
+pub fn put_i64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_le(v.to_u64()) }
+pub fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(v.to_bits()) }
+pub fn put_f64(mut b: std.bytes.Bytes, v: f64) { b.push_u64_le(v.to_bits()) }

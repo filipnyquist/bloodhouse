@@ -16,7 +16,7 @@ jobs:
     env:
       BLOOD_VERSION: "0.0.22"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang
         run: |

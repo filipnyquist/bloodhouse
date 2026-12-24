@@ -31,6 +31,9 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Check
         run: blood check
 

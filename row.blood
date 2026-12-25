@@ -306,12 +306,73 @@ pub fn QueryResult.rows_typed<T: Row>(move r: QueryResult) -> Vec<T> fails { Err
     out
 }
 
+/// Consumes `b` and invokes `on_row` for each decoded row in order without retaining the rows
+/// past the callback. Return `false` from `on_row` to stop early.
+pub fn Block.each_row_typed<T: Row>(move b: Block, on_row: |move T| -> bool) fails { Error } {
+    let rows: Vec<T> = b.rows_typed<T>()?
+    for row in move rows {
+        if !on_row(move row) { break }
+    }
+}
+
 /// Runs `sql` and decodes its rows into `T`.
 pub fn Conn.query_rows<T: Row>(mut c: Conn, sql: str) -> Vec<T> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
     let r: QueryResult = c.query(sql)?
     r.rows_typed<T>()?
+}
+
+/// Streams `sql` block by block, decoding each row into `T` and invoking `on_row` immediately.
+/// Memory stays bounded by one server block. Returning `false` from `on_row` cancels and drains
+/// the query, leaving the connection usable.
+pub fn Conn.query_each_row<T: Row>(mut c: Conn, sql: str, on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let decode_err: Option<Error> = .None
+    let summary: QuerySummary = c.query_each_block(sql, |b: Block| -> bool {
+        let owned: Block = b.clone()
+        let decoded: Result<Vec<T>, Error> = try { .Ok(owned.rows_typed<T>()?) } catch { e => .Err(e) }
+        match decoded {
+            .Err(e) => {
+                decode_err = .Some(move e)
+                false
+            }
+            .Ok(rows) => {
+                for row in move rows {
+                    if !on_row(move row) { return false }
+                }
+                true
+            },
+        }
+    })?
+    if decode_err is .Some(e) { fail e }
+    summary
+}
+
+/// Streams `sql` with server-side parameters, decoding each row into `T` and invoking `on_row`.
+pub fn Conn.query_each_row_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let decode_err: Option<Error> = .None
+    let summary: QuerySummary = c.query_each_block_params(sql, params, |b: Block| -> bool {
+        let owned: Block = b.clone()
+        let decoded: Result<Vec<T>, Error> = try { .Ok(owned.rows_typed<T>()?) } catch { e => .Err(e) }
+        match decoded {
+            .Err(e) => {
+                decode_err = .Some(move e)
+                false
+            }
+            .Ok(rows) => {
+                for row in move rows {
+                    if !on_row(move row) { return false }
+                }
+                true
+            },
+        }
+    })?
+    if decode_err is .Some(e) { fail e }
+    summary
 }
 
 /// Runs `sql` with server-side parameters and decodes its rows into `T`.

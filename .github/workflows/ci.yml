@@ -13,6 +13,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        clickhouse: ["26.12", "25.12"]
     env:
       BLOOD_VERSION: "0.0.22"
     steps:
@@ -50,7 +54,7 @@ jobs:
             -e CLICKHOUSE_PASSWORD=blood \
             -p 127.0.0.1:19000:9000 \
             -p 127.0.0.1:19023:8123 \
-            clickhouse/clickhouse-server:26.12
+            clickhouse/clickhouse-server:${{ matrix.clickhouse }}
 
           certs="$RUNNER_TEMP/ch-certs"
           mkdir -p "$certs"
@@ -84,7 +88,7 @@ jobs:
             -p 127.0.0.1:19440:9440 \
             -v "$certs:/etc/clickhouse-server/certs:ro" \
             -v "$certs/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro" \
-            clickhouse/clickhouse-server:26.12
+            clickhouse/clickhouse-server:${{ matrix.clickhouse }}
 
           for i in $(seq 1 60); do
             if curl -sf -u blood:blood http://127.0.0.1:19023/ping >/dev/null 2>&1; then

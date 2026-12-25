@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.3 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.4 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.3" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.4" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -348,7 +348,9 @@ and `@clickhouse.Row(json: true)` decodes JSON text through `std.json.decode` in
 implements `std.Json`. A `@clickhouse.Row(json: true)` field of type `Option<T>` maps a `Nullable(JSON)`
 `NULL` to `Option.None` and a JSON object to `Option.Some`. `Block.rows_typed<T>()` and
 `QueryResult.rows_typed<T>()` are the underlying helpers; `Conn.query_rows_params` and pooled
-`Pool.query_rows*` are also available.
+`Pool.query_rows*` are also available. For bounded-memory streaming use
+`Conn.query_each_row<T>(sql, on_row)` / `Pool.query_each_row<T>(...)` (and `*_params`), which
+decode each block’s rows and hand each row to `on_row` without retaining the whole result.
 
 ### JSON columns
 

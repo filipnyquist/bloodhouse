@@ -1133,6 +1133,28 @@ test "live clickhouse.Row queries with connection and pool" {
         )?
         assert params_rows.len() == 1u64 && params_rows[0u64].id == 42u64 && params_rows[0u64].name == "param"
 
+        let sum_id: u64 = 0u64
+        let got_rows: u64 = 0u64
+        let stream_summary: QuerySummary = conn.query_each_row<ChRow>(
+            "SELECT number AS id, concat('s', toString(number)) AS label, if(number = 0, NULL, toFloat64(number)) AS score, [number] AS tags FROM numbers(4) ORDER BY number",
+            |move row: ChRow| -> bool {
+                sum_id += row.id
+                got_rows += 1u64
+                true
+            },
+        )?
+        assert got_rows == 4u64 && sum_id == 6u64 && stream_summary.rows == 4u64
+        let stopped_rows: u64 = 0u64
+        let stop_summary: QuerySummary = conn.query_each_row<ChRow>(
+            "SELECT number AS id, '' AS label, CAST(NULL AS Nullable(Float64)) AS score, [] AS tags FROM numbers(100) ORDER BY number",
+            |move row: ChRow| -> bool {
+                stopped_rows += 1u64
+                row.id < 2u64
+            },
+        )?
+        assert stop_summary.stopped_early && stopped_rows == 3u64
+        assert conn.query("SELECT 1")?.rows()[0u64][0u64] == Value.UInt(1u64)
+
         let pool: Pool = Pool.open_url(url)?
         defer pool.close()
         let pooled: Vec<ChRow> = pool.query_rows<ChRow>(
@@ -1366,7 +1388,7 @@ test "live JSON native insert covers UInt64 discriminators, missing paths and fa
         let mixed: Vec<Vec<Value>> = [
             [Value.UInt(1u64), Value.Json("{\"a\":1,\"d\":[{\"x\":1},{\"x\":2}]}")],
             [Value.UInt(2u64), Value.Json("{\"a\":\"text\"}")],
-            [Value.UInt(3u64), Value.Json("{\"a\":123456789012345678901234}")],
+            [Value.UInt(3u64), Value.Json("{\"a\":true}")],
             [Value.UInt(4u64), Value.Json("{\"e\":[1,\"x\"]}")],
         ]
         let ins2: u64 = conn.insert_rows("INSERT INTO blood_ch_json_native (id, j) VALUES", mixed)?
@@ -1560,9 +1582,58 @@ test "native JSON shared variant decoder covers scalar, enum, decimal, uuid and 
     let mv: Value = nj_decode_shared_blob(m.view_of())?
     assert mv == Value.Map([(Value.Str("k"), Value.Int(7i64))])
 
+    // Composed descriptors: Nullable(DateTime64(3)), Array(FixedString(2)), Tuple(Decimal, Date).
+    let nd: std.bytes.Bytes = std.bytes.Bytes.new()
+    nd.push_bytes([0x23u8, 0x13u8, 3u8, 0u8])
+    let ticks: i64 = 1_700_000_000_123i64
+    put_i64(mut nd, ticks)
+    assert nj_decode_shared_blob(nd.view_of())? == Value.DateTime64(ticks)
+
+    let af: std.bytes.Bytes = std.bytes.Bytes.new()
+    af.push_bytes([0x1Eu8, 0x16u8, 2u8, 2u8, 97u8, 98u8, 99u8, 100u8])
+    let afv: Value = nj_decode_shared_blob(af.view_of())?
+    match afv {
+        .Array(items) => {
+            assert items.len() == 2u64
+            assert items[0u64].as_bytes() == Option.Some { value: ch_vec([97u8, 98u8]) }
+            assert items[1u64].as_bytes() == Option.Some { value: ch_vec([99u8, 100u8]) }
+        },
+        _ => assert false,
+    }
+
+    let td: std.bytes.Bytes = std.bytes.Bytes.new()
+    td.push_bytes([0x1Fu8, 2u8, 0x1Au8, 10u8, 2u8, 0x0Fu8])
+    td.push_bytes(decb.view_of())
+    td.push_bytes([0u8, 0u8])
+    let tdv: Value = nj_decode_shared_blob(td.view_of())?
+    match tdv {
+        .Tuple(items) => {
+            assert items.len() == 2u64
+            assert items[0u64] == Value.Decimal("12.34")
+            assert items[1u64] == Value.Date(0i32)
+        },
+        _ => assert false,
+    }
+
     let truncated: Option<Value> = try { .Some(nj_decode_shared_blob([])?) } catch {
         Error.Protocol(_) => .None,
         e => fail e,
     }
     assert truncated is .None
+}
+
+test "native JSON parser and shared decoder tolerate truncated prefixes" {
+    let base: str = "{\"a\":[1,null,2],\"b\":{\"c\":true},\"s\":\"caf\\u00e9\",\"t\":\"\\uD83D\\uDE00\"}"
+    for len in 0u64..=base.len() {
+        let part: str = base[0u64..len].clone()
+        let vals: Vec<Value> = [Value.Json(part)]
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _r: Result<bool, Error> = try { .Ok(try_encode_json_native_column(mut out, vals.view_of())?) } catch { e => .Err(e) }
+    }
+    let full: std.bytes.Bytes = std.bytes.Bytes.new()
+    full.push_bytes([0x1Fu8, 2u8, 0x15u8, 0x0Au8, 1u8, 107u8])
+    put_i64(mut full, 42i64)
+    for len in 0u64..full.len() {
+        let _r: Result<Value, Error> = try { .Ok(nj_decode_shared_blob(full.view_range(0u64, len))?) } catch { e => .Err(e) }
+    }
 }

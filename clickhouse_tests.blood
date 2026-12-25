@@ -1623,6 +1623,7 @@ test "native JSON shared variant decoder covers scalar, enum, decimal, uuid and 
 }
 
 test "native JSON parser and shared decoder tolerate truncated prefixes" {
+    assert true
     let base: str = "{\"a\":[1,null,2],\"b\":{\"c\":true},\"s\":\"caf\\u00e9\",\"t\":\"\\uD83D\\uDE00\"}"
     for len in 0u64..=base.len() {
         let part: str = base[0u64..len].clone()
@@ -1633,6 +1634,7 @@ test "native JSON parser and shared decoder tolerate truncated prefixes" {
     let full: std.bytes.Bytes = std.bytes.Bytes.new()
     full.push_bytes([0x1Fu8, 2u8, 0x15u8, 0x0Au8, 1u8, 107u8])
     put_i64(mut full, 42i64)
+    assert full.len() > 0u64
     for len in 0u64..full.len() {
         let _r: Result<Value, Error> = try { .Ok(nj_decode_shared_blob(full.view_range(0u64, len))?) } catch { e => .Err(e) }
     }

@@ -947,7 +947,7 @@ priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [Q
     put_str(mut c.tx, "") // query_id
     if c.revision >= REV_CLIENT_INFO { write_client_info(mut c) }
     // Our revision always serializes settings as strings.
-    if !c.json_native {
+    if !c.json_native && (c.server.version_major > 24u64 || (c.server.version_major == 24u64 && c.server.version_minor >= 8u64)) {
         put_str(mut c.tx, "output_format_native_write_json_as_string")
         put_u8(mut c.tx, 0u8)
         put_str(mut c.tx, "1")

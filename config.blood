@@ -173,7 +173,8 @@ priv fn parse_secure_flag(val: str) -> bool fails { Error } {
 ///
 /// `user:password@` is optional (defaults to user `default`, empty password); the path is the
 /// database (default `default`). Supported query parameters: `connect_timeout` (ms),
-/// `send_receive_timeout` (ms), and `secure` (`true`/`false`) for explicit schemes.
+/// `send_receive_timeout` (ms), `secure` (`true`/`false`), `compression` (`none`/`lz4`/`zstd`),
+/// and `json_native` (`true`/`false`).
 pub fn Config.from_url(url: str) -> Config fails { Error } {
     if url.len() == 0u64 {
         fail Error.Config("empty ClickHouse URL")
@@ -232,6 +233,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
     let connect_timeout_ms: u64 = 10_000u64
     let send_receive_timeout_ms: u64 = 0u64
     let compression: Compression = .None
+    let json_native: bool = true
     let secure_override: bool = secure
     if parsed.query is .Some(q) {
         let qlen: u64 = q.len()
@@ -250,6 +252,8 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
                     secure_override = parse_secure_flag(v)?
                 } else if k == "compression" {
                     compression = parse_compression(v)?
+                } else if k == "json_native" {
+                    json_native = parse_secure_flag(v)?
                 } else {
                     fail Error.Config("unknown ClickHouse URL parameter '${k}'")
                 }
@@ -268,6 +272,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
         send_receive_timeout_ms,
         insert_block_rows: 8192u64,
         compression,
+        json_native,
     }
     validate_config(cfg)?
     cfg

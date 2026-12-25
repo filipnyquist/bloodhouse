@@ -285,11 +285,13 @@ priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> ne
             let nulls: Vec<u8> = read_bytes_vec(mut c, n)?
             let inner: TypeSpec = inner_box.view().to_owned()
             let inner_vals: Vec<Value> = decode_column_data(mut c, inner, n)?
+            inner_vals.reverse()
             for i in 0u64..n {
+                let iv: Value = inner_vals.pop() ?? Value.Null
                 if nulls[i] != 0u8 {
                     out.push(Value.Null)
                 } else {
-                    out.push(inner_vals[i].clone())
+                    out.push(move iv)
                 }
             }
         }
@@ -299,6 +301,7 @@ priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> ne
             let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
             let inner: TypeSpec = inner_box.view().to_owned()
             let flat: Vec<Value> = decode_column_data(mut c, inner, total)?
+            flat.reverse()
             let start: u64 = 0u64
             for i in 0u64..n {
                 let end: u64 = offsets[i]
@@ -306,7 +309,10 @@ priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> ne
                     fail Error.Protocol("Array offsets are not monotonic")
                 }
                 let row: Vec<Value> = Vec.with_capacity<Value>(end - start)
-                for j in start..end { row.push(flat[j].clone()) }
+                for _ in start..end {
+                    let Option.Some(v) = flat.try_pop() else { fail Error.Protocol("Array offsets exceed data") }
+                    row.push(move v)
+                }
                 out.push(Value.Array(move row))
                 start = end
             }

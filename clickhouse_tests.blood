@@ -10,7 +10,8 @@ test "Config.from_url parses clickhouses URLs and defaults" {
     assert c.connect_timeout_ms == 2500u64
     assert c.effective_port() == 9440u16
 
-    let plain: Config = Config.from_url("clickhouse://example.test:19000?send_receive_timeout=500")?
+    let plain: Config = Config.from_url("clickhouse://example.test:19000?send_receive_timeout=500&json_native=false")?
+    assert !plain.json_native
     assert !plain.secure
     assert plain.port == 19000u16
     assert plain.user == "default"
@@ -1451,7 +1452,7 @@ test "live JSON with json_native=false uses text blocks" {
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_text")?
         let _ = conn.execute("CREATE TABLE blood_ch_json_text (id UInt64, j JSON, n Nullable(JSON)) ENGINE = Memory")?
         let _ = conn.insert_rows("INSERT INTO blood_ch_json_text (id, j, n) VALUES", [
-            [Value.UInt(1u64), Value.Json("{\"a\":1,\"b\":[1,2]}"), Value.Json("{\"k\":true}")],
+            [Value.UInt(1u64), Value.Json("{\"a\":1,\"b\":[1,2]}"), Value.Json("{\"x\":5,\"y\":\"ok\"}")],
             [Value.UInt(2u64), Value.Json("{\"a\":2}"), Value.Null],
         ])?
         let res: QueryResult = conn.query("SELECT id, j, n FROM blood_ch_json_text ORDER BY id")?
@@ -1460,6 +1461,108 @@ test "live JSON with json_native=false uses text blocks" {
         assert got[0u64][1u64] is Value.Json(_)
         assert got[0u64][2u64] is Value.Json(_)
         assert got[1u64][2u64] is Value.Null
+        let opt_rows: Vec<ChJsonOptRow> = conn.query_rows<ChJsonOptRow>("SELECT id, n AS payload FROM blood_ch_json_text ORDER BY id")?
+        assert opt_rows.len() == 2u64
+        match opt_rows[0u64].payload {
+            .Some(p) => assert p.x == 5u64 && p.y == "ok",
+            .None => assert false,
+        }
+        assert opt_rows[1u64].payload is Option.None
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_text")?
     }
+}
+
+test "live JSON typed paths format dates and shared data decodes" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_typed")?
+        let _ = conn.execute("CREATE TABLE blood_ch_json_typed (id UInt64, j JSON(d Date, dt DateTime, dt64 DateTime64(3), u UUID, dec Decimal(10,2))) ENGINE = Memory")?
+        let _ = conn.insert_rows("INSERT INTO blood_ch_json_typed (id, j) VALUES", [
+            [Value.UInt(1u64), Value.Json("{\"d\":\"2024-03-04\",\"dt\":\"2024-03-04 05:06:07\",\"dt64\":\"2024-03-04 05:06:07.123\",\"u\":\"00112233-4455-6677-8899-aabbccddeeff\",\"dec\":12.34}")],
+        ])?
+        let res: QueryResult = conn.query("SELECT j FROM blood_ch_json_typed")?
+        let text: str = match res.rows()[0u64][0u64].clone() {
+            Value.Json(t) => t,
+            _ => fail Error.TypeMismatch("expected JSON"),
+        }
+        let dom: std.json.Value = Value.Json(move text).into_type<std.json.Value>()?
+        assert json_str_text(dom, "d")? == "2024-03-04"
+        assert json_str_text(dom, "dt")? == "2024-03-04 05:06:07"
+        assert json_str_text(dom, "dt64")? == "2024-03-04 05:06:07.123"
+        assert json_str_text(dom, "u")? == "00112233-4455-6677-8899-aabbccddeeff"
+        assert json_number_text(dom, "dec")? == "12.34"
+
+        // Explicit string-format override still decodes through the same reader.
+        let res2: QueryResult = conn.query_with_settings(
+            "SELECT j FROM blood_ch_json_typed",
+            [Setting { name: "output_format_native_write_json_as_string", value: "1" }],
+        )?
+        assert res2.rows()[0u64][0u64] is Value.Json(_)
+
+        // A tiny dynamic-path budget spills paths into shared data.
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_shared")?
+        let _ = conn.execute("CREATE TABLE blood_ch_json_shared (id UInt64, j JSON(max_dynamic_paths=1)) ENGINE = Memory")?
+        let _ = conn.insert_rows("INSERT INTO blood_ch_json_shared (id, j) VALUES", [
+            [Value.UInt(1u64), Value.Json("{\"a\":1,\"b\":\"hello\",\"c\":2.5,\"d\":true}")],
+        ])?
+        let res3: QueryResult = conn.query("SELECT j FROM blood_ch_json_shared")?
+        let text3: str = match res3.rows()[0u64][0u64].clone() {
+            Value.Json(t) => t,
+            _ => fail Error.TypeMismatch("expected JSON"),
+        }
+        let dom3: std.json.Value = Value.Json(move text3).into_type<std.json.Value>()?
+        assert json_number_text(dom3, "a")? == "1"
+        assert json_str_text(dom3, "b")? == "hello"
+        assert json_number_text(dom3, "c")? == "2.5"
+        assert json_child(dom3, "d")? is .Bool { value: true }
+
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_typed")?
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_shared")?
+    }
+}
+
+test "native JSON shared variant decoder covers scalar, enum, decimal, uuid and map" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x15u8); b.push_bytes([2u8, 104u8, 105u8])
+    assert nj_decode_shared_blob(b.view_of())? == Value.Str("hi")
+
+    let i: std.bytes.Bytes = std.bytes.Bytes.new()
+    i.push_byte(0x0Au8); i.push_bytes([42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert nj_decode_shared_blob(i.view_of())? == Value.Int(42i64)
+
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.push_byte(0x0Fu8); d.push_bytes([0u8, 0u8])
+    assert nj_decode_shared_blob(d.view_of())? == Value.Date(0i32)
+
+    let e: std.bytes.Bytes = std.bytes.Bytes.new()
+    e.push_byte(0x17u8); e.push_byte(1u8); e.push_bytes([3u8, 114u8, 101u8, 100u8, 1u8]); e.push_byte(1u8)
+    assert nj_decode_shared_blob(e.view_of())? == Value.Str("red")
+
+    let decb: Vec<u8> = decimal_parse("12.34", 8u64, 2u8)?
+    let dc: std.bytes.Bytes = std.bytes.Bytes.new()
+    dc.push_byte(0x1Au8); dc.push_byte(10u8); dc.push_byte(2u8); dc.push_bytes(decb.view_of())
+    let dv: Value = nj_decode_shared_blob(dc.view_of())?
+    let Option.Some(dtxt) = dv.as_decimal() else { assert false; return }
+    assert dtxt == "12.34"
+
+    let u: std.bytes.Bytes = std.bytes.Bytes.new()
+    u.push_byte(0x1Du8)
+    for _ in 0u64..16u64 { u.push_byte(1u8) }
+    assert nj_decode_shared_blob(u.view_of())? is Value.Uuid(_)
+
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    m.push_byte(0x27u8); m.push_byte(0x15u8); m.push_byte(0x0Au8); m.push_byte(1u8)
+    m.push_bytes([1u8, 107u8])
+    m.push_bytes([7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let mv: Value = nj_decode_shared_blob(m.view_of())?
+    assert mv == Value.Map([(Value.Str("k"), Value.Int(7i64))])
+
+    let truncated: Option<Value> = try { .Some(nj_decode_shared_blob([])?) } catch {
+        Error.Protocol(_) => .None,
+        e => fail e,
+    }
+    assert truncated is .None
 }

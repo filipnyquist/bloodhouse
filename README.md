@@ -21,8 +21,8 @@ ClickHouse native protocol client for [Blood](https://github.com/anomalyco/blood
 > and always verifies the server certificate chain and host name against a `tls.TrustStore`.
 > APIs will change.
 
-ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`, `tls`, and
-`tls.io`. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
+ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`, `lz4`, `pool`,
+`tls`, and `tls.io`. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
 
 ## Features
 
@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.2 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.3 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.2" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.3" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -539,8 +539,8 @@ a `(id UInt64, payload JSON)` Memory table, 200,000 rows of a 113-byte nested pa
 
 | Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
 |---|---|---|
-| `INSERT` | **90 ms** (~2.2M rows/s, ~240 MiB/s payload) | 21 ms (~9.5M rows/s) |
-| `SELECT` buffered (`ORDER BY id`) | **89 ms** (~2.2M rows/s, ~240 MiB/s payload) | 11 ms (~18M rows/s) |
+| `INSERT` | **92 ms** (~2.2M rows/s, ~235 MiB/s payload) | 21 ms (~9.5M rows/s) |
+| `SELECT` buffered (`ORDER BY id`) | **78 ms** (~2.5M rows/s, ~278 MiB/s payload) | 11 ms (~18M rows/s) |
 
 `INSERT` uses the native typed-path encoder: the client parses each row once, groups values into
 per-path typed dynamic columns (`String`, `Int64`, `UInt64`, `Float64`, `Bool`,
@@ -554,8 +554,9 @@ when client parser CPU matters more than server parsing.
 
 `SELECT` reads native binary JSON blocks and rebuilds JSON text on the client (a block-level
 path tree and zero-copy value emitter), avoiding ClickHouse's single-threaded JSON-to-text
-serialization: ~89 ms versus ~107 ms with the earlier text-read path (~17% faster) and ~120 ms
-for the server's own `toString(payload)` path.
+serialization: ~78 ms versus ~107 ms with the earlier text-read path (~27% faster) and ~120 ms
+for the server's own `toString(payload)` path. Typed JSON paths render Date/DateTime/UUID/Decimal
+values and shared-variant blobs properly instead of dropping typed date/time values.
 
 ### Pool and streaming
 

@@ -4,6 +4,7 @@ namespace clickhouse;
 priv struct JsonReadState {
     priv string_mode: bool,
     priv typed: Vec<(str, NativeColState)>,
+    priv typed_types: Vec<str>,
     priv dyn_paths: Vec<str>,
     priv dyn_cols: Vec<DynamicReadState>,
 }
@@ -149,6 +150,7 @@ priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState nee
             return .Json(JsonReadState {
                 string_mode: true,
                 typed: [],
+                typed_types: [],
                 dyn_paths: [],
                 dyn_cols: [],
             })
@@ -163,15 +165,17 @@ priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState nee
         for _ in 0u64..npaths { dyn_paths.push(read_str(mut c)?) }
         typed_names.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { std.text.cmp(a.0, b.0) })
         let typed: Vec<(str, NativeColState)> = Vec.with_capacity<(str, NativeColState)>(typed_names.len())
+        let typed_types: Vec<str> = Vec.with_capacity<str>(typed_names.len())
         for i in 0u64..typed_names.len() {
             let pname: str = typed_names[i].0.clone()
             let tname: str = typed_names[i].1.clone()
             let st: NativeColState = read_native_col_state(mut c, tname)?
             typed.push((pname, move st))
+            typed_types.push(tname)
         }
         let dyn_cols: Vec<DynamicReadState> = Vec.with_capacity<DynamicReadState>(npaths)
         for _ in 0u64..npaths { dyn_cols.push(read_dynamic_state(mut c)?) }
-        return .Json(JsonReadState { string_mode: false, typed: move typed, dyn_paths, dyn_cols: move dyn_cols })
+        return .Json(JsonReadState { string_mode: false, typed: move typed, typed_types: move typed_types, dyn_paths, dyn_cols: move dyn_cols })
     }
     if s == "Dynamic" || nj_starts(s, "Dynamic(") {
         return .Dynamic(read_dynamic_state(mut c)?)
@@ -265,8 +269,37 @@ priv fn nj_read_leb_str(data: [u8], at: u64) -> (str, u64) fails { Error } {
 priv fn nj_skip_type(data: [u8], at0: u64) -> u64 fails { Error } {
     let (tag, at2): (u64, u64) = nj_read_leb(data, at0)?
     let at: u64 = at2
-    if tag == 0x15u64 || tag == 0x04u64 || tag == 0x0Au64 || tag == 0x0Eu64 || tag == 0x2Du64 || tag == 0x00u64 || tag == 0x0Du64 {
+    if tag == 0x15u64 || tag == 0x00u64 || tag == 0x0Du64 || (tag >= 0x01u64 && tag <= 0x0Cu64) || tag == 0x0Fu64 || tag == 0x10u64 || tag == 0x11u64 || tag == 0x1Du64 || tag == 0x28u64 || tag == 0x29u64 {
         return at
+    }
+    if tag == 0x12u64 {
+        let (_, a1): (str, u64) = nj_read_leb_str(data, at)?
+        return a1
+    }
+    if tag == 0x13u64 {
+        let (_, a1): (u64, u64) = nj_read_leb(data, at)?
+        return a1
+    }
+    if tag == 0x14u64 {
+        let (_, a1): (u64, u64) = nj_read_leb(data, at)?
+        let (_, a2): (str, u64) = nj_read_leb_str(data, a1)?
+        return a2
+    }
+    if tag == 0x17u64 || tag == 0x18u64 {
+        let (cnt, a1): (u64, u64) = nj_read_leb(data, at)?
+        let a: u64 = a1
+        for _ in 0u64..cnt {
+            let (_, a2): (str, u64) = nj_read_leb_str(data, a)?
+            a = a2 + (if tag == 0x17u64 { 1u64 } else { 2u64 })
+        }
+        return a
+    }
+    if tag == 0x19u64 || tag == 0x1Au64 || tag == 0x1Bu64 || tag == 0x1Cu64 {
+        return at + 2u64
+    }
+    if tag == 0x27u64 {
+        let a1: u64 = nj_skip_type(data, at)?
+        return nj_skip_type(data, a1)?
     }
     if tag == 0x16u64 {
         let (w, a2): (u64, u64) = nj_read_leb(data, at)?
@@ -327,6 +360,113 @@ priv fn nj_decode_shared_type(data: [u8], at: u64, tag: u64) -> (Value, u64) fai
         if tag == 0x0Au64 { return (Value.Int(std.bytes.load_u64_le(view, 0u64).to_i64()), at + 8u64) }
         if tag == 0x04u64 { return (Value.UInt(std.bytes.load_u64_le(view, 0u64)), at + 8u64) }
         return (Value.Float(std.f64.from_bits(std.bytes.load_u64_le(view, 0u64))), at + 8u64)
+    }
+    if tag >= 0x01u64 && tag <= 0x0Cu64 {
+        let width: u64 = if tag <= 0x06u64 { [1u64, 2u64, 4u64, 8u64, 16u64, 32u64][(tag - 1u64)] } else { [1u64, 2u64, 4u64, 8u64, 16u64, 32u64][(tag - 7u64)] }
+        if at + width > data.len { fail Error.Protocol("truncated integer") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + width])
+        let view: [u8] = bytes.view_of()
+        if width == 16u64 || width == 32u64 {
+            let signed: bool = tag >= 0x07u64 && tag <= 0x0Cu64
+            return (Value.BigInt(bigint_format(view, signed)), at + width)
+        }
+        if tag >= 0x07u64 {
+            let v: i64 = if width == 1u64 { data[at].to_i8().to_i64() }
+                else if width == 2u64 { std.bytes.load_u16_le(view, 0u64).to_i16().to_i64() }
+                else if width == 4u64 { std.bytes.load_u32_le(view, 0u64).to_i32().to_i64() }
+                else { std.bytes.load_u64_le(view, 0u64).to_i64() }
+            return (Value.Int(v), at + width)
+        }
+        let v: u64 = if width == 1u64 { data[at].to_u64() }
+            else if width == 2u64 { std.bytes.load_u16_le(view, 0u64).to_u64() }
+            else if width == 4u64 { std.bytes.load_u32_le(view, 0u64).to_u64() }
+            else { std.bytes.load_u64_le(view, 0u64) }
+        return (Value.UInt(v), at + width)
+    }
+    if tag == 0x0Du64 {
+        if at + 4u64 > data.len { fail Error.Protocol("truncated float32") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 4u64])
+        let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), 0u64))
+        return (Value.Float(v.to_f64()), at + 4u64)
+    }
+    if tag == 0x0Fu64 {
+        if at + 2u64 > data.len { fail Error.Protocol("truncated date") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 2u64])
+        return (Value.Date(std.bytes.load_u16_le(bytes.view_of(), 0u64).to_i32()), at + 2u64)
+    }
+    if tag == 0x10u64 || tag == 0x11u64 {
+        if at + 4u64 > data.len { fail Error.Protocol("truncated date/time") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 4u64])
+        let x: u32 = std.bytes.load_u32_le(bytes.view_of(), 0u64)
+        if tag == 0x10u64 { return (Value.Date(x.to_i32()), at + 4u64) }
+        return (Value.DateTime(x.to_i64()), at + 4u64)
+    }
+    if tag == 0x12u64 {
+        let (_, a1): (str, u64) = nj_read_leb_str(data, at)?
+        if a1 + 4u64 > data.len { fail Error.Protocol("truncated datetime") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[a1..a1 + 4u64])
+        return (Value.DateTime(std.bytes.load_u32_le(bytes.view_of(), 0u64).to_i64()), a1 + 4u64)
+    }
+    if tag == 0x13u64 || tag == 0x14u64 {
+        let (_, a1): (u64, u64) = nj_read_leb(data, at)?
+        let a2: u64 = if tag == 0x14u64 { let (_, x): (str, u64) = nj_read_leb_str(data, a1)?; x } else { a1 }
+        if a2 + 8u64 > data.len { fail Error.Protocol("truncated datetime64") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[a2..a2 + 8u64])
+        return (Value.DateTime64(std.bytes.load_u64_le(bytes.view_of(), 0u64).to_i64()), a2 + 8u64)
+    }
+    if tag == 0x17u64 || tag == 0x18u64 {
+        let (cnt, a1): (u64, u64) = nj_read_leb(data, at)?
+        let names: Vec<(str, i64)> = Vec.with_capacity<(str, i64)>(cnt)
+        let pos: u64 = a1
+        for _ in 0u64..cnt {
+            let (nm, a2): (str, u64) = nj_read_leb_str(data, pos)?
+            let v: i64 = if tag == 0x17u64 { data[a2].to_i8().to_i64() } else { std.bytes.load_u16_le(std.slice.to_vec(data[a2..a2 + 2u64]).view_of(), 0u64).to_i16().to_i64() }
+            names.push((nm, v))
+            pos = a2 + (if tag == 0x17u64 { 1u64 } else { 2u64 })
+        }
+        let v: i64 = if tag == 0x17u64 { data[pos].to_i8().to_i64() } else { std.bytes.load_u16_le(std.slice.to_vec(data[pos..pos + 2u64]).view_of(), 0u64).to_i16().to_i64() }
+        let pos2: u64 = pos + (if tag == 0x17u64 { 1u64 } else { 2u64 })
+        for i in 0u64..names.len() { if names[i].1 == v { return (Value.Str(names[i].0.clone()), pos2) } }
+        return (Value.Int(v), pos2)
+    }
+    if tag == 0x19u64 || tag == 0x1Au64 || tag == 0x1Bu64 || tag == 0x1Cu64 {
+        if at + 2u64 > data.len { fail Error.Protocol("truncated decimal descriptor") }
+        let scale: u8 = data[at + 1u64]
+        let width: u64 = if tag == 0x19u64 { 4u64 } else if tag == 0x1Au64 { 8u64 } else if tag == 0x1Bu64 { 16u64 } else { 32u64 }
+        let a1: u64 = at + 2u64
+        if a1 + width > data.len { fail Error.Protocol("truncated decimal") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[a1..a1 + width])
+        return (Value.Decimal(decimal_format(bytes.view_of(), scale)), a1 + width)
+    }
+    if tag == 0x1Du64 {
+        if at + 16u64 > data.len { fail Error.Protocol("truncated uuid") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 16u64])
+        let view: [u8] = bytes.view_of()
+        let uval: [u8; 16] = if true { uuid_from_wire(std.bytes.load_u64_le(view, 0u64), std.bytes.load_u64_le(view, 8u64)) } else { [0u8; 16] }
+        return (Value.Uuid(uval), at + 16u64)
+    }
+    if tag == 0x27u64 {
+        let (ktag, a1): (u64, u64) = nj_read_leb(data, at)?
+        let (vtag, a2): (u64, u64) = nj_read_leb(data, a1)?
+        let (cnt, a3): (u64, u64) = nj_read_leb(data, a2)?
+        let out: Vec<(Value, Value)> = Vec.with_capacity<(Value, Value)>(cnt)
+        let pos: u64 = a3
+        for _ in 0u64..cnt {
+            let (k, a4): (Value, u64) = nj_decode_shared_type(data, pos, ktag)?
+            let (v, a5): (Value, u64) = nj_decode_shared_type(data, a4, vtag)?
+            out.push((move k, move v))
+            pos = a5
+        }
+        return (Value.Map(move out), pos)
+    }
+    if tag == 0x28u64 {
+        if at + 4u64 > data.len { fail Error.Protocol("truncated ipv4") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 4u64])
+        return (Value.Str(format_ipv4(std.bytes.load_u32_le(bytes.view_of(), 0u64))), at + 4u64)
+    }
+    if tag == 0x29u64 {
+        if at + 16u64 > data.len { fail Error.Protocol("truncated ipv6") }
+        return (Value.Bytes(std.slice.to_vec(data[at..at + 16u64])), at + 16u64)
     }
     if tag == 0x23u64 {
         let (inner_tag, a1): (u64, u64) = nj_read_leb(data, at)?
@@ -425,6 +565,64 @@ priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
     out.push_byte(34u8)
 }
 
+priv fn nj_format_dt64(ticks: i64, scale: u8) -> str fails { Error } {
+    let mult: i64 = 1i64
+    for _ in 0u8..scale { mult *= 10i64 }
+    let secs: i64 = if ticks >= 0i64 { ticks / mult } else { -((-ticks + mult - 1i64) / mult) }
+    let frac: i64 = ticks - secs * mult
+    let out: str = format_datetime_utc(secs)?
+    if scale > 0u8 {
+        std.text.push(mut out, ".")
+        let digits: str = std.text.show<i64>(frac)
+        for _ in digits.len()..scale.to_u64() { std.text.push(mut out, "0") }
+        std.text.push(mut out, digits)
+    }
+    out
+}
+
+priv fn nj_format_typed(move v: Value, spec: TypeSpec) -> Value fails { Error } {
+    match spec {
+        .Date | .Date32 => match v {
+            .Date(d) => Value.Str(format_date_days(d.to_i64())?),
+            other => other,
+        },
+        .DateTime => match v {
+            .DateTime(x) => Value.Str(format_datetime_utc(x)?),
+            other => other,
+        },
+        .DateTime64 { scale } => match v {
+            .DateTime64(x) => Value.Str(nj_format_dt64(x, scale)?),
+            other => other,
+        },
+        .Nullable { inner } => match v {
+            .Null => Value.Null,
+            other => nj_format_typed(move other, inner.view().to_owned())?,
+        },
+        .Array { inner } => match v {
+            .Array(items) => {
+                let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
+                let ispec: TypeSpec = inner.view().to_owned()
+                for i in 0u64..items.len() { out.push(nj_format_typed(items[i].clone(), ispec)?) }
+                Value.Array(move out)
+            },
+            other => other,
+        },
+        .Tuple { items: specs } => match v {
+            .Tuple(vals) => {
+                let out: Vec<Value> = Vec.with_capacity<Value>(vals.len())
+                for i in 0u64..vals.len() {
+                    if i < specs.len() { out.push(nj_format_typed(vals[i].clone(), specs[i])?) }
+                    else { out.push(vals[i].clone()) }
+                }
+                Value.Tuple(move out)
+            },
+            other => other,
+        },
+        .LowCardinality { inner } => nj_format_typed(move v, inner.view().to_owned())?,
+        _ => v,
+    }
+}
+
 priv fn nj_emit_ref(mut out: std.bytes.Bytes, v: Value) fails { Error } {
     match v {
         .Null => out.push_bytes([110u8, 117u8, 108u8, 108u8]),
@@ -468,7 +666,9 @@ priv fn nj_emit_ref(mut out: std.bytes.Bytes, v: Value) fails { Error } {
         .Decimal(s) => out.push_str(s),
         .BigInt(s) => nj_escape_string(mut out, s)?,
         .Uuid(bytes) => nj_escape_string(mut out, format_uuid(bytes))?,
-        .Date(_) | .DateTime(_) | .DateTime64(_) => out.push_bytes([110u8, 117u8, 108u8, 108u8]),
+        .Date(d) => nj_escape_string(mut out, format_date_days(d.to_i64())?)?,
+        .DateTime(x) => nj_escape_string(mut out, format_datetime_utc(x)?)?,
+        .DateTime64(x) => nj_escape_string(mut out, nj_format_dt64(x, 3u8)?)?,
     }
 }
 
@@ -664,7 +864,7 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
             chunks.push(move vals)
         }
     }
-    let pos: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    for i in 0u64..k { chunks[i].reverse() }
     let out: Vec<Value> = Vec.with_capacity<Value>(n)
     for r in 0u64..n {
         let d: u8 = disc[r]
@@ -672,9 +872,8 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
             out.push(Value.Null)
         } else {
             let di: u64 = d.to_u64()
-            let p: u64 = pos[di]
-            out.push(chunks[di][p].clone())
-            pos[di] = p + 1u64
+            let Option.Some(v) = chunks[di].try_pop() else { fail Error.Protocol("variant offsets exceed data") }
+            out.push(move v)
         }
     }
     out
@@ -703,17 +902,19 @@ priv fn read_native_col_data(mut c: Conn, state: NativeColState, n: u64) -> Vec<
             for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
             let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
             let flat: Vec<Value> = read_native_col_data(mut c, inner_s, total)?
+            flat.reverse()
             let out: Vec<Value> = Vec.with_capacity<Value>(n)
             let start: u64 = 0u64
-            if total > 0u64 || n > 0u64 {
-                for i in 0u64..n {
-                    let end: u64 = offsets[i]
-                    if end < start || end > total { fail Error.Protocol("array offsets not monotonic") }
-                    let row: Vec<Value> = Vec.with_capacity<Value>(end - start)
-                    for j in start..end { row.push(flat[j].clone()) }
-                    out.push(Value.Array(move row))
-                    start = end
+            for i in 0u64..n {
+                let end: u64 = offsets[i]
+                if end < start || end > total { fail Error.Protocol("array offsets not monotonic") }
+                let row: Vec<Value> = Vec.with_capacity<Value>(end - start)
+                for _ in start..end {
+                    let Option.Some(v) = flat.try_pop() else { fail Error.Protocol("array offsets exceed data") }
+                    row.push(move v)
                 }
+                out.push(Value.Array(move row))
+                start = end
             }
             out
         },
@@ -784,7 +985,15 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
     let typed_vals: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(state.typed.len())
     for i in 0u64..state.typed.len() {
         let col: NativeColState = state.typed[i].1.clone()
-        typed_vals.push(read_native_col_data(mut c, col, n)?)
+        let raw: Vec<Value> = read_native_col_data(mut c, col, n)?
+        if i < state.typed_types.len() {
+            let tspec: TypeSpec = parse_type_name(state.typed_types[i])?
+            let converted: Vec<Value> = Vec.with_capacity<Value>(raw.len())
+            for r in 0u64..raw.len() { converted.push(nj_format_typed(raw[r].clone(), tspec)?) }
+            typed_vals.push(move converted)
+        } else {
+            typed_vals.push(move raw)
+        }
     }
     let dyn_vals: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(state.dyn_cols.len())
     for i in 0u64..state.dyn_cols.len() {

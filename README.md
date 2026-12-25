@@ -49,7 +49,9 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 - ClickHouse `JSON`, `JSON(...)`, `Nullable(JSON)`, `Array(JSON)`, `Map(..., JSON)` and tuple
   fields decode to `Value.Json(str)` without re-parsing on read; inserts accept `Value.Json(...)`,
   JSON text in `Value.Str(...)`, or `Value.Null`; `Value.from_json`/`into_json` convert to and
-  from `std.Json` types.
+  from `std.Json` types. Bare `JSON` inserts parse each row once on the client into typed
+  per-path dynamic columns and send native V2 blocks (falling back to JSON-text blocks for
+  mixed or unsupported shapes).
 - A bounded, thread-safe connection pool (`Pool`, `PoolConfig`, `Lease`) over `pkg/pool` with
   LIFO reuse, warmup, acquire timeouts, checkout ping probing, idle/lifetime expiry, and TLS
   trust-store support.
@@ -65,7 +67,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.0 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.1 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -78,7 +80,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.0" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -491,7 +493,7 @@ CLICKHOUSE_TEST_CA=/path/to/ca.crt \
 blood test
 ```
 
-The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_ch_json`, `blood_comp_test`,
+The live tests create `blood_ch_types`, `blood_ch_bigtypes`, `blood_ch_json`, `blood_ch_json_native`, `blood_comp_test`,
 `blood_stream_test`, `blood_stream_ins` and `blood_skip_types`; exercise every supported type
 (including Decimals, 128/256-bit integers, Nothing, Interval and nested JSON) through `INSERT`
 and `SELECT`; check query parameters (including JSON) and `@derive(clickhouse.Row)` queries;
@@ -520,28 +522,34 @@ links.
 
 ### JSON
 
-Measured with a `(id UInt64, payload JSON)` Memory table and an identical String table, 200,000
-rows of a 113-byte nested payload (`uid`, `event`, `price`, `tags`, `meta`; 22.7 MB payload
-total), best of 3 runs, uncompressed:
+Measured against the same ClickHouse 26.12 instance with a release build (`blood test --release`),
+a `(id UInt64, payload JSON)` Memory table, 200,000 rows of a 113-byte nested payload (`uid`,
+`event`, `price`, `tags`, `meta`; 22.7 MB payload total), best of 3 runs, uncompressed:
 
 | Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
 |---|---|---|
-| `INSERT` | 210 ms (~0.95M rows/s, ~103 MiB/s payload) | 51 ms (~3.9M rows/s, ~421 MiB/s payload) |
-| `SELECT` buffered (`ORDER BY id`) | 118 ms (~1.70M rows/s, ~184 MiB/s payload) | 31 ms (~6.4M rows/s, ~689 MiB/s payload) |
-| `SELECT` streaming (`query_each_block`) | 114 ms (~1.76M rows/s) | 41 ms (~4.9M rows/s) |
+| `INSERT` | **93 ms** (~2.15M rows/s, ~233 MiB/s payload) | 21 ms (~9.5M rows/s) |
+| `SELECT` buffered (`ORDER BY id`) | **107 ms** (~1.87M rows/s, ~203 MiB/s payload) | 11 ms (~18M rows/s) |
+| `SELECT` streaming (`query_each_block`) | **112 ms** (~1.78M rows/s) | — |
 
-The gap is ClickHouse's server-side JSON parsing and text serialization, not the client:
-`SELECT id, toString(payload) FROM ...` takes ~124 ms, the same as selecting the JSON column.
-The connector decodes a JSON column by moving one `Value.Json(str)` per row with no DOM parse;
-on top of a JSON `SELECT`:
+`INSERT` uses the native typed-path encoder: the client parses each row once, groups values into
+per-path typed dynamic columns (`String`, `Int64`, `UInt64`, `Float64`, `Bool`,
+`Array(Nullable(T))`) and writes an `ObjectSerializationVersion::V2` block, eliminating
+ClickHouse's per-row JSON text deserializer. That cuts JSON insert time from ~182 ms with the
+JSON-text wire fallback to 93 ms (~2x); blocks containing mixed types, nested arrays/objects, or
+other unsupported shapes transparently fall back to JSON-text blocks. Debug builds (`blood test`
+without `--release`) spend substantially more CPU in the client parser (~4x slower inserts).
 
-- `@derive(clickhouse.Row)` with a raw `str` field: 124 ms (~1.61M rows/s).
-- `@clickhouse.Row(json: true)` typed `std.json` decode: 226 ms (~0.89M rows/s, ~0.5 µs/row).
-- `std.json.Value` DOM field: 316 ms (~0.63M rows/s, ~1 µs/row).
+`SELECT` remains bounded by ClickHouse's single-threaded JSON-to-text serialization
+(`SELECT toString(payload)` costs the same ~120 ms); the connector moves one `Value.Json(str)`
+per row with no DOM parse. Client-side row decoding on top of the JSON `SELECT` (release):
 
-With 113-byte payloads, compression adds CPU without reducing bytes much (LZ4: 210 ms insert /
-143 ms select; ZSTD: 235 ms insert / 130 ms select); `Compression.None` is fastest locally,
-while LZ4/ZSTD pay off for larger JSON documents or real networks.
+- `@derive(clickhouse.Row)` with a raw `str` field: 113 ms (~1.77M rows/s).
+- `@clickhouse.Row(json: true)` typed `std.json` decode: 141 ms (~1.42M rows/s, ~0.15 µs/row).
+- `std.json.Value` DOM field: 197 ms (~1.02M rows/s, ~0.45 µs/row).
+
+Compression with 113-byte payloads adds little (LZ4: 103 ms insert / 119 ms select; ZSTD:
+100 ms insert / 121 ms select); use LZ4/ZSTD for larger JSON documents or real networks.
 
 ### Pool and streaming
 

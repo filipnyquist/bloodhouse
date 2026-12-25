@@ -1309,3 +1309,66 @@ test "live JSON columns, nested containers, typed paths, Row fields and params" 
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json")?
     }
 }
+
+test "live JSON native insert covers UInt64 discriminators, missing paths and fallback shapes" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_native")?
+        let _ = conn.execute("CREATE TABLE blood_ch_json_native (id UInt64, j JSON) ENGINE = Memory")?
+
+        // Homogeneous block with UInt64 values (variant order after SharedVariant), a missing
+        // row, and a nullable array element.
+        let rows: Vec<Vec<Value>> = [
+            [Value.UInt(1u64), Value.Json("{\"u\":18446744073709551615,\"s\":\"hi\",\"arr\":[1,null,2],\"f\":1.5,\"b\":true}")],
+            [Value.UInt(2u64), Value.Json("{}")],
+            [Value.UInt(3u64), Value.Json("{\"u\":18446744073709551614,\"s\":\"ok\",\"arr\":[],\"f\":2.5,\"b\":false}")],
+        ]
+        let ins: u64 = conn.insert_rows("INSERT INTO blood_ch_json_native (id, j) VALUES", rows)?
+        assert ins == 3u64
+        let res: QueryResult = conn.query("SELECT id, j FROM blood_ch_json_native ORDER BY id")?
+        let got: Vec<Vec<Value>> = res.rows()
+        assert got.len() == 3u64
+        match got[0u64][1u64].clone() {
+            Value.Json(text) => {
+                let dom: std.json.Value = Value.Json(move text).into_type<std.json.Value>()?
+                assert json_child(dom, "u")? is .Number { value: _ }
+            }
+            _ => assert false,
+        }
+        match got[1u64][1u64].clone() {
+            Value.Json(text) => assert text == "{}",
+            _ => assert false,
+        }
+        match got[2u64][1u64].clone() {
+            Value.Json(text) => {
+                let dom: std.json.Value = Value.Json(move text).into_type<std.json.Value>()?
+                match json_child(dom, "arr")? {
+                    .List { items } => assert items.len() == 0u64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Mixed/unsupported shapes fall back to JSON-text encoding for that block.
+        let _ = conn.execute("TRUNCATE TABLE blood_ch_json_native")?
+        let mixed: Vec<Vec<Value>> = [
+            [Value.UInt(1u64), Value.Json("{\"a\":1,\"d\":[{\"x\":1},{\"x\":2}]}")],
+            [Value.UInt(2u64), Value.Json("{\"a\":\"text\"}")],
+            [Value.UInt(3u64), Value.Json("{\"a\":123456789012345678901234}")],
+            [Value.UInt(4u64), Value.Json("{\"e\":[1,\"x\"]}")],
+        ]
+        let ins2: u64 = conn.insert_rows("INSERT INTO blood_ch_json_native (id, j) VALUES", mixed)?
+        assert ins2 == 4u64
+        let res2: QueryResult = conn.query("SELECT id, j FROM blood_ch_json_native ORDER BY id")?
+        let got2: Vec<Vec<Value>> = res2.rows()
+        assert got2.len() == 4u64
+        assert got2[1u64][1u64] is Value.Json(_)
+        assert got2[2u64][1u64] is Value.Json(_)
+        assert got2[3u64][1u64] is Value.Json(_)
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_native")?
+    }
+}

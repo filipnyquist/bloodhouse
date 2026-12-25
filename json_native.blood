@@ -1,0 +1,1010 @@
+/// Native binary encoding for ClickHouse `JSON` insert blocks.
+///
+/// Writes `ObjectSerializationVersion::V2` with all paths in the shared-data map, sorted within
+/// each row. This moves JSON parsing from ClickHouse's per-row text deserializer to a single
+/// streaming client pass and lets the server ingest columnar data directly.
+namespace clickhouse;
+
+@derive(Copy)
+priv struct JsonNativeEntry {
+    priv path_off: u64,
+    priv path_len: u64,
+    priv blob_off: u64,
+    priv blob_len: u64,
+}
+
+priv struct JsonCursor {
+    priv text: [u8],
+    priv pos: u64,
+}
+
+@inline(always)
+priv fn json_err(msg: str) -> Error {
+    Error.TypeMismatch("invalid JSON value for JSON column: ".concat(msg))
+}
+
+@inline(always)
+priv fn json_skip_ws(mut cur: JsonCursor) {
+    let n: u64 = cur.text.len
+    while cur.pos < n {
+        let c: u8 = cur.text[cur.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            cur.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+@inline(always)
+priv fn json_peek(cur: JsonCursor) -> Option<u8> {
+    if cur.pos >= cur.text.len { return .None }
+    .Some(cur.text[cur.pos])
+}
+
+@inline(always)
+priv fn json_expect(mut cur: JsonCursor, ch: u8) fails { Error } {
+    if cur.pos >= cur.text.len || cur.text[cur.pos] != ch {
+        fail json_err("unexpected character")
+    }
+    cur.pos += 1u64
+}
+
+@inline(always)
+priv fn json_hex(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    .None
+}
+
+@inline(always)
+priv fn json_parse_hex4(mut cur: JsonCursor) -> u32 fails { Error } {
+    if cur.pos + 4u64 > cur.text.len { fail json_err("truncated unicode escape") }
+    let cp: u32 = 0u32
+    for _ in 0u64..4u64 {
+        let b: u8 = cur.text[cur.pos]
+        cur.pos += 1u64
+        let v: Option<u32> = json_hex(b)
+        let Option.Some(d) = v else { fail json_err("invalid unicode escape") }
+        cp = (cp << 4u32) | d
+    }
+    cp
+}
+
+priv fn json_push_utf8(mut dst: std.bytes.Bytes, cp: u32) fails { Error } {
+    if cp <= 127u32 {
+        dst.push_byte(cp.to_u8())
+    } else if cp <= 2047u32 {
+        dst.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        dst.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp <= 65535u32 {
+        dst.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        dst.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        dst.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp <= 1114111u32 {
+        dst.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        dst.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        dst.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        dst.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        fail json_err("unicode code point out of range")
+    }
+}
+
+@inline(always)
+priv fn json_parse_string_into(mut cur: JsonCursor, mut dst: std.bytes.Bytes) fails { Error } {
+    json_expect(mut cur, 34u8)?
+    let n: u64 = cur.text.len
+    while cur.pos < n {
+        let b: u8 = cur.text[cur.pos]
+        if b == 34u8 {
+            cur.pos += 1u64
+            return
+        }
+        if b < 32u8 { fail json_err("unescaped control character in string") }
+        if b != 92u8 {
+            let run_start: u64 = cur.pos
+            while cur.pos < n {
+                let c: u8 = cur.text[cur.pos]
+                if c == 34u8 || c == 92u8 || c < 32u8 { break }
+                cur.pos += 1u64
+            }
+            dst.push_bytes(cur.text[run_start..cur.pos])
+            continue
+        }
+        cur.pos += 1u64
+        if cur.pos >= n { fail json_err("unterminated escape") }
+        let e: u8 = cur.text[cur.pos]
+        cur.pos += 1u64
+        if e == 34u8 { dst.push_byte(34u8) }
+        else if e == 92u8 { dst.push_byte(92u8) }
+        else if e == 47u8 { dst.push_byte(47u8) }
+        else if e == 98u8 { dst.push_byte(8u8) }
+        else if e == 102u8 { dst.push_byte(12u8) }
+        else if e == 110u8 { dst.push_byte(10u8) }
+        else if e == 114u8 { dst.push_byte(13u8) }
+        else if e == 116u8 { dst.push_byte(9u8) }
+        else if e == 117u8 {
+            let hi: u32 = json_parse_hex4(mut cur)?
+            if hi >= 55296u32 && hi <= 56319u32 {
+                if cur.pos + 2u64 > n || cur.text[cur.pos] != 92u8 || cur.text[cur.pos + 1u64] != 117u8 {
+                    fail json_err("unpaired high surrogate")
+                }
+                cur.pos += 2u64
+                let lo: u32 = json_parse_hex4(mut cur)?
+                if lo < 56320u32 || lo > 57343u32 { fail json_err("invalid low surrogate") }
+                let cp: u32 = 65536u32 + ((hi - 55296u32) << 10u32) + (lo - 56320u32)
+                json_push_utf8(mut dst, cp)?
+            } else if hi >= 56320u32 && hi <= 57343u32 {
+                fail json_err("unpaired low surrogate")
+            } else {
+                json_push_utf8(mut dst, hi)?
+            }
+        } else {
+            fail json_err("unknown escape")
+        }
+    }
+    fail json_err("unterminated string")
+}
+
+@inline(always)
+priv fn json_scan_number(mut cur: JsonCursor) -> (bool, bool) fails { Error } {
+    let n: u64 = cur.text.len
+    let start: u64 = cur.pos
+    let is_float: bool = false
+    if cur.pos < n && cur.text[cur.pos] == 45u8 { cur.pos += 1u64 }
+    if cur.pos >= n { fail json_err("truncated number") }
+    let first: u8 = cur.text[cur.pos]
+    if first == 48u8 {
+        cur.pos += 1u64
+        if cur.pos < n {
+            let d: u8 = cur.text[cur.pos]
+            if d >= 48u8 && d <= 57u8 { fail json_err("leading zero in number") }
+        }
+    } else if first >= 49u8 && first <= 57u8 {
+        cur.pos += 1u64
+        while cur.pos < n {
+            let d: u8 = cur.text[cur.pos]
+            if d >= 48u8 && d <= 57u8 { cur.pos += 1u64 } else { break }
+        }
+    } else {
+        fail json_err("invalid number")
+    }
+    if cur.pos < n && cur.text[cur.pos] == 46u8 {
+        is_float = true
+        cur.pos += 1u64
+        if cur.pos >= n { fail json_err("truncated fraction") }
+        let d0: u8 = cur.text[cur.pos]
+        if d0 < 48u8 || d0 > 57u8 { fail json_err("invalid fraction") }
+        while cur.pos < n {
+            let d: u8 = cur.text[cur.pos]
+            if d >= 48u8 && d <= 57u8 { cur.pos += 1u64 } else { break }
+        }
+    }
+    if cur.pos < n && (cur.text[cur.pos] == 101u8 || cur.text[cur.pos] == 69u8) {
+        is_float = true
+        cur.pos += 1u64
+        if cur.pos < n && (cur.text[cur.pos] == 43u8 || cur.text[cur.pos] == 45u8) { cur.pos += 1u64 }
+        if cur.pos >= n { fail json_err("truncated exponent") }
+        let e0: u8 = cur.text[cur.pos]
+        if e0 < 48u8 || e0 > 57u8 { fail json_err("invalid exponent") }
+        while cur.pos < n {
+            let d: u8 = cur.text[cur.pos]
+            if d >= 48u8 && d <= 57u8 { cur.pos += 1u64 } else { break }
+        }
+    }
+    let is_int: bool = !is_float
+    (is_int, cur.pos > start)
+}
+
+@inline(always)
+priv fn json_parse_u64_bytes(seg: [u8]) -> u64 fails { std.Malformed, std.Overflow } {
+    if seg.len == 0u64 { fail std.Malformed { at: 0u64 } }
+    let acc: u64 = 0u64
+    for i in 0u64..seg.len {
+        let b: u8 = seg[i]
+        if b < 48u8 || b > 57u8 { fail std.Malformed { at: i } }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > 1_844_674_407_370_955_161u64 { fail std.Overflow {} }
+        let next: u64 = acc * 10u64 + d
+        if next < acc { fail std.Overflow {} }
+        acc = next
+    }
+    acc
+}
+
+@inline(always)
+priv fn json_append_number(mut cur: JsonCursor, mut out: std.bytes.Bytes) fails { Error } {
+    let start: u64 = cur.pos
+    let (is_int, _ok): (bool, bool) = json_scan_number(mut cur)?
+    let seg: [u8] = cur.text[start..cur.pos]
+    if !is_int {
+        let f: Option<f64> = try { .Some(std.num.parse_f64_bytes(seg)?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        let val: f64 = match f {
+            .Some(x) => x,
+            .None => fail json_err("invalid floating-point number"),
+        }
+        out.push_byte(0x0Eu8)
+        put_f64(mut out, val)
+        return
+    }
+    let signed: Option<i64> = try { .Some(std.num.parse_i64_bytes(seg)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match signed {
+        .Some(x) => {
+            out.push_byte(0x0Au8)
+            put_i64(mut out, x)
+            return
+        }
+        .None => (),
+    }
+    let unsigned: Option<u64> = try { .Some(json_parse_u64_bytes(seg)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match unsigned {
+        .Some(x) => {
+            out.push_byte(0x04u8)
+            put_u64_le(mut out, x)
+            return
+        }
+        .None => (),
+    }
+    let seg_str: str = try { std.bytes.to_str(seg)? } catch { std.Malformed { .. } => fail json_err("invalid number bytes") }
+    let i128b: Option<Vec<u8>> = try { .Some(bigint_parse(seg_str, 16u64, true)?) } catch { Error.TypeMismatch(_) => .None, _ => ? }
+    match i128b {
+        .Some(bytes) => {
+            out.push_byte(0x0Bu8)
+            out.push_bytes(bytes.view_of())
+            return
+        }
+        .None => (),
+    }
+    let u128b: Option<Vec<u8>> = try { .Some(bigint_parse(seg_str, 16u64, false)?) } catch { Error.TypeMismatch(_) => .None, _ => ? }
+    match u128b {
+        .Some(bytes) => {
+            out.push_byte(0x05u8)
+            out.push_bytes(bytes.view_of())
+            return
+        }
+        .None => (),
+    }
+    let f: Option<f64> = try { .Some(std.num.parse_f64_bytes(seg)?) } catch { std.Malformed { .. } => .None }
+    let val: f64 = match f {
+        .Some(x) => x,
+        .None => fail json_err("number out of range"),
+    }
+    out.push_byte(0x0Eu8)
+    put_f64(mut out, val)
+}
+
+@inline(always)
+priv fn json_path_cmp(paths: [u8], a: JsonNativeEntry, b: JsonNativeEntry) -> std.Ordering {
+    let al: u64 = a.path_len
+    let bl: u64 = b.path_len
+    let n: u64 = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let x: u8 = paths[a.path_off + i]
+        let y: u8 = paths[b.path_off + i]
+        if x < y { return std.Ordering.Less }
+        if x > y { return std.Ordering.Greater }
+    }
+    if al < bl { std.Ordering.Less }
+    else if al > bl { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+@inline(always)
+priv fn json_literal(mut cur: JsonCursor, word: str) -> bool {
+    let n: u64 = word.len()
+    if cur.pos + n > cur.text.len { return false }
+    let b: [u8] = cur.text
+    for i in 0u64..n {
+        if b[cur.pos + i] != word.byte(i) { return false }
+    }
+    cur.pos += n
+    true
+}
+
+priv fn json_scalar_array_tag(tag: u8) -> bool {
+    tag == 0x15u8 || tag == 0x0Au8 || tag == 0x04u8 || tag == 0x0Eu8 || tag == 0x2Du8
+}
+
+@inline(always)
+priv fn json_skip_string(mut cur: JsonCursor) fails { Error } {
+    json_expect(mut cur, 34u8)?
+    let n: u64 = cur.text.len
+    while cur.pos < n {
+        let b: u8 = cur.text[cur.pos]
+        if b == 34u8 {
+            cur.pos += 1u64
+            return
+        }
+        if b == 92u8 {
+            cur.pos += 1u64
+            if cur.pos >= n { fail json_err("unterminated escape") }
+            // A \u escape leaves its hex digits (none are a quote or backslash) to the scan.
+        }
+        cur.pos += 1u64
+    }
+    fail json_err("unterminated string")
+}
+
+@inline(always)
+priv fn json_scan_number_tag(mut cur: JsonCursor) -> u8 fails { Error } {
+    let start: u64 = cur.pos
+    let (is_int, _ok): (bool, bool) = json_scan_number(mut cur)?
+    let seg: [u8] = cur.text[start..cur.pos]
+    if !is_int { return 0x0Eu8 }
+    let signed: Option<i64> = try { .Some(std.num.parse_i64_bytes(seg)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if signed is .Some { return 0x0Au8 }
+    let unsigned: Option<u64> = try { .Some(json_parse_u64_bytes(seg)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if unsigned is .Some { return 0x04u8 }
+    0u8 // unsupported large integer: fall back to the generic array path
+}
+
+@inline(always)
+priv fn json_append_number_value(mut cur: JsonCursor, mut out: std.bytes.Bytes, tag: u8) fails { Error } {
+    let start: u64 = cur.pos
+    let (is_int, _ok): (bool, bool) = json_scan_number(mut cur)?
+    let seg: [u8] = cur.text[start..cur.pos]
+    if tag == 0x0Eu8 {
+        let f: Option<f64> = try { .Some(std.num.parse_f64_bytes(seg)?) } catch { std.Malformed { .. } => .None }
+        let v: f64 = match f {
+            .Some(x) => x,
+            .None => fail json_err("invalid floating-point number"),
+        }
+        put_f64(mut out, v)
+        return
+    }
+    if !is_int { fail json_err("mixed number type in JSON array") }
+    if tag == 0x0Au8 {
+        let v: Option<i64> = try { .Some(std.num.parse_i64_bytes(seg)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let Option.Some(x) = v else { fail json_err("mixed integer type in JSON array") }
+        put_i64(mut out, x)
+        return
+    }
+    let v: Option<u64> = try { .Some(json_parse_u64_bytes(seg)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let Option.Some(x) = v else { fail json_err("mixed integer type in JSON array") }
+    put_u64_le(mut out, x)
+}
+
+/// Tries to parse an array of homogeneous scalars (strings, numbers, bools, and nulls) directly
+/// into its nullable field encoding without temporary per-row buffers. Returns `false` after
+/// resetting the cursor when the array is empty, mixed, or nested.
+@inline(always)
+priv fn json_try_parse_scalar_array(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) -> bool fails { Error } {
+    let start_pos: u64 = cur.pos
+    json_expect(mut cur, 91u8)?
+    json_skip_ws(mut cur)
+    let Option.Some(first) = json_peek(cur) else { fail json_err("truncated array") }
+    if first == 93u8 {
+        cur.pos = start_pos
+        return false // let the generic path emit the canonical empty-array type
+    }
+    let count: u64 = 0u64
+    let tag: u8 = 0u8
+    let has_non_null: bool = false
+    let all_null: bool = true
+    while true {
+        json_skip_ws(mut cur)
+        let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated array") }
+        let elem_tag: u8 = if ch == 34u8 {
+            json_skip_string(mut cur)?
+            0x15u8
+        } else if ch == 116u8 {
+            if !json_literal(mut cur, "true") { fail json_err("invalid true literal") }
+            0x2Du8
+        } else if ch == 102u8 {
+            if !json_literal(mut cur, "false") { fail json_err("invalid false literal") }
+            0x2Du8
+        } else if ch == 110u8 {
+            if !json_literal(mut cur, "null") { fail json_err("invalid null literal") }
+            0x00u8
+        } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
+            let nt: u8 = json_scan_number_tag(mut cur)?
+            if nt == 0u8 {
+                cur.pos = start_pos
+                return false
+            }
+            nt
+        } else {
+            cur.pos = start_pos
+            return false
+        }
+        count += 1u64
+        if elem_tag == 0x00u8 {
+            // null element
+        } else {
+            all_null = false
+            if !has_non_null {
+                has_non_null = true
+                tag = elem_tag
+            } else if elem_tag != tag {
+                cur.pos = start_pos
+                return false
+            }
+        }
+        json_skip_ws(mut cur)
+        let Option.Some(sep) = json_peek(cur) else { fail json_err("truncated array") }
+        if sep == 44u8 {
+            cur.pos += 1u64
+            continue
+        }
+        if sep == 93u8 {
+            cur.pos += 1u64
+            break
+        }
+        fail json_err("expected ',' or ']' in array")
+    }
+    if all_null { tag = 0x15u8 }
+    if has_non_null && tag != 0x15u8 && tag != 0x2Du8 && tag != 0x0Au8 && tag != 0x04u8 && tag != 0x0Eu8 {
+        cur.pos = start_pos
+        return false
+    }
+    // Second pass: write the exact Field encoding directly, with no temporary array buffers.
+    cur.pos = start_pos
+    json_expect(mut cur, 91u8)?
+    out.push_bytes([0x1Eu8, 0x23u8, tag])
+    put_varint(mut out, count)
+    for _ in 0u64..count {
+        json_skip_ws(mut cur)
+        let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated array") }
+        if ch == 110u8 {
+            if !json_literal(mut cur, "null") { fail json_err("invalid null literal") }
+            out.push_byte(1u8)
+        } else {
+            out.push_byte(0u8)
+            if ch == 34u8 {
+                str_buf.clear()
+                json_parse_string_into(mut cur, mut str_buf)?
+                put_varint(mut out, str_buf.len())
+                out.push_bytes(str_buf.view_of())
+            } else if ch == 116u8 {
+                if !json_literal(mut cur, "true") { fail json_err("invalid true literal") }
+                out.push_byte(1u8)
+            } else if ch == 102u8 {
+                if !json_literal(mut cur, "false") { fail json_err("invalid false literal") }
+                out.push_byte(0u8)
+            } else {
+                json_append_number_value(mut cur, mut out, tag)?
+            }
+        }
+        json_skip_ws(mut cur)
+        let Option.Some(sep) = json_peek(cur) else { fail json_err("truncated array") }
+        if sep == 44u8 {
+            cur.pos += 1u64
+        } else if sep == 93u8 {
+            cur.pos += 1u64
+        } else {
+            fail json_err("expected ',' or ']' in array")
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn json_parse_array_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+    if json_try_parse_scalar_array(mut cur, mut out, mut str_buf)? { return }
+    json_expect(mut cur, 91u8)?
+    json_skip_ws(mut cur)
+    if json_peek(cur) is .Some(c) && c == 93u8 {
+        cur.pos += 1u64
+        out.push_bytes([0x1Eu8, 0x23u8, 0x15u8])
+        put_varint(mut out, 0u64)
+        return
+    }
+    let elems: std.bytes.Bytes = std.bytes.Bytes.new()
+    let starts: Vec<u64> = Vec.new()
+    let count: u64 = 0u64
+    while true {
+        json_skip_ws(mut cur)
+        starts.push(elems.len())
+        json_parse_value_into(mut cur, mut elems, mut str_buf)?
+        count += 1u64
+        json_skip_ws(mut cur)
+        let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated array") }
+        if ch == 44u8 {
+            cur.pos += 1u64
+            continue
+        }
+        if ch == 93u8 {
+            cur.pos += 1u64
+            break
+        }
+        fail json_err("expected ',' or ']' in array")
+    }
+    let ev: [u8] = elems.view_of()
+    let uniform_tag: u8 = 0u8
+    let uniform: bool = true
+    let has_non_null: bool = false
+    let all_null: bool = true
+    for k in 0u64..count {
+        let off: u64 = starts[k]
+        let tag: u8 = ev[off]
+        if tag == 0x00u8 { continue }
+        all_null = false
+        if !has_non_null {
+            has_non_null = true
+            uniform_tag = tag
+        } else if tag != uniform_tag {
+            uniform = false
+        }
+    }
+    if all_null {
+        out.push_bytes([0x1Eu8, 0x23u8, 0x15u8])
+        put_varint(mut out, count)
+        for _ in 0u64..count { out.push_byte(1u8) }
+        return
+    }
+    if uniform && json_scalar_array_tag(uniform_tag) {
+        out.push_bytes([0x1Eu8, 0x23u8, uniform_tag])
+        put_varint(mut out, count)
+        for k in 0u64..count {
+            let off: u64 = starts[k]
+            let end: u64 = if k + 1u64 < count { starts[k + 1u64] } else { elems.len() }
+            if ev[off] == 0x00u8 {
+                out.push_byte(1u8)
+            } else {
+                out.push_byte(0u8)
+                out.push_bytes(ev[off + 1u64..end])
+            }
+        }
+        return
+    }
+    if uniform && uniform_tag == 0x30u8 {
+        let first_off: u64 = starts[0u64]
+        let first_end: u64 = if count > 1u64 { starts[1u64] } else { elems.len() }
+        if first_end - first_off >= 7u64 {
+            out.push_byte(0x1Eu8)
+            out.push_bytes(ev[first_off..first_off + 7u64])
+            put_varint(mut out, count)
+            for k in 0u64..count {
+                let off: u64 = starts[k]
+                let end: u64 = if k + 1u64 < count { starts[k + 1u64] } else { elems.len() }
+                out.push_bytes(ev[off + 7u64..end])
+            }
+            return
+        }
+    }
+    out.push_bytes([0x1Eu8, 0x2Bu8, 32u8])
+    put_varint(mut out, count)
+    out.push_bytes(ev)
+}
+
+@inline(always)
+priv fn json_parse_object_entries(
+    mut cur: JsonCursor,
+    mut path: std.bytes.Bytes,
+    mut paths: std.bytes.Bytes,
+    mut blobs: std.bytes.Bytes,
+    mut entries: Vec<JsonNativeEntry>,
+    mut str_buf: std.bytes.Bytes,
+) fails { Error } {
+    json_expect(mut cur, 123u8)?
+    json_skip_ws(mut cur)
+    if json_peek(cur) is .Some(c) && c == 125u8 {
+        cur.pos += 1u64
+        return
+    }
+    loop {
+        json_skip_ws(mut cur)
+        let Option.Some(k0) = json_peek(cur) else { fail json_err("expected object key") }
+        if k0 != 34u8 { fail json_err("expected object key") }
+        str_buf.clear()
+        json_parse_string_into(mut cur, mut str_buf)?
+        json_skip_ws(mut cur)
+        json_expect(mut cur, 58u8)?
+        json_skip_ws(mut cur)
+        let next_opt: Option<u8> = json_peek(cur)
+        let Option.Some(next) = next_opt else { fail json_err("truncated object value") }
+        if next == 123u8 {
+            let old_len: u64 = path.len()
+            if old_len > 0u64 { path.push_byte(46u8) }
+            path.push_bytes(str_buf.view_of())
+            json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf)?
+            path.truncate(old_len)
+        } else if next == 110u8 {
+            if !json_literal(mut cur, "null") { fail json_err("invalid null literal") }
+        } else {
+            let p_off: u64 = paths.len()
+            if path.len() > 0u64 {
+                paths.push_bytes(path.view_of())
+                paths.push_byte(46u8)
+            }
+            paths.push_bytes(str_buf.view_of())
+            let p_len: u64 = paths.len() - p_off
+            let b_off: u64 = blobs.len()
+            json_parse_value_into(mut cur, mut blobs, mut str_buf)?
+            let b_len: u64 = blobs.len() - b_off
+            entries.push(JsonNativeEntry { path_off: p_off, path_len: p_len, blob_off: b_off, blob_len: b_len })
+        }
+        json_skip_ws(mut cur)
+        let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated object") }
+        if ch == 44u8 {
+            cur.pos += 1u64
+            continue
+        }
+        if ch == 125u8 {
+            cur.pos += 1u64
+            break
+        }
+        fail json_err("expected ',' or '}' in object")
+    }
+}
+
+@inline(always)
+priv fn json_parse_object_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    let paths: std.bytes.Bytes = std.bytes.Bytes.new()
+    let blobs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let entries: Vec<JsonNativeEntry> = Vec.new()
+    json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf)?
+    let pv: [u8] = paths.view_of()
+    entries.sort_by(|a: JsonNativeEntry, b: JsonNativeEntry| -> std.Ordering { json_path_cmp(pv, a, b) })
+    out.push_bytes([0x30u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    put_varint(mut out, entries.len())
+    let bv: [u8] = blobs.view_of()
+    for i in 0u64..entries.len() {
+        let e: JsonNativeEntry = entries[i]
+        put_bytes_str(mut out, pv[e.path_off..e.path_off + e.path_len])
+        out.push_bytes(bv[e.blob_off..e.blob_off + e.blob_len])
+    }
+}
+
+@inline(always)
+priv fn json_parse_value_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+    json_skip_ws(mut cur)
+    let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated value") }
+    if ch == 34u8 {
+        str_buf.clear()
+        json_parse_string_into(mut cur, mut str_buf)?
+        out.push_byte(0x15u8)
+        put_varint(mut out, str_buf.len())
+        out.push_bytes(str_buf.view_of())
+    } else if ch == 123u8 {
+        json_parse_object_into(mut cur, mut out, mut str_buf)?
+    } else if ch == 91u8 {
+        json_parse_array_into(mut cur, mut out, mut str_buf)?
+    } else if ch == 116u8 {
+        if !json_literal(mut cur, "true") { fail json_err("invalid true literal") }
+        out.push_byte(0x2Du8)
+        out.push_byte(1u8)
+    } else if ch == 102u8 {
+        if !json_literal(mut cur, "false") { fail json_err("invalid false literal") }
+        out.push_byte(0x2Du8)
+        out.push_byte(0u8)
+    } else if ch == 110u8 {
+        if !json_literal(mut cur, "null") { fail json_err("invalid null literal") }
+        out.push_byte(0x00u8)
+    } else if ch == 45u8 || (ch >= 48u8 && ch <= 57u8) {
+        json_append_number(mut cur, mut out)?
+    } else {
+        fail json_err("unexpected value byte")
+    }
+}
+
+@inline(always)
+priv fn json_parse_row_text(
+    text: [u8],
+    mut path: std.bytes.Bytes,
+    mut row_paths: std.bytes.Bytes,
+    mut row_blobs: std.bytes.Bytes,
+    mut entries: Vec<JsonNativeEntry>,
+    mut str_buf: std.bytes.Bytes,
+) fails { Error } {
+    if text.len == 0u64 { return }
+    let text_len: u64 = text.len
+    let cur: JsonCursor = JsonCursor { text: text, pos: 0u64 }
+    json_skip_ws(mut cur)
+    let Option.Some(first) = json_peek(cur) else { fail json_err("empty input") }
+    if first != 123u8 { fail json_err("JSON column value must be an object") }
+    json_parse_object_entries(mut cur, mut path, mut row_paths, mut row_blobs, mut entries, mut str_buf)?
+    json_skip_ws(mut cur)
+    if cur.pos != text_len { fail json_err("trailing characters after JSON object") }
+}
+
+/// Describes one dynamic path discovered while scanning a JSON column block.
+priv struct JsonDynDesc {
+    priv name: str,
+    priv kind: u8,
+    priv elem_tag: u8,
+    priv type_name: str,
+    priv disc: u8,
+}
+
+/// Per-path column buffers accumulated during the second JSON pass.
+priv struct JsonDynState {
+    priv disc: std.bytes.Bytes,
+    priv col: std.bytes.Bytes,
+    priv offs: std.bytes.Bytes,
+    priv nulls: std.bytes.Bytes,
+    priv vals: std.bytes.Bytes,
+    priv present: u64,
+    priv present_elems: u64,
+}
+
+@inline(always)
+priv fn json_scalar_type_name(tag: u8) -> Option<str> {
+    if tag == 0x15u8 { return .Some("String") }
+    if tag == 0x0Au8 { return .Some("Int64") }
+    if tag == 0x04u8 { return .Some("UInt64") }
+    if tag == 0x0Eu8 { return .Some("Float64") }
+    if tag == 0x2Du8 { return .Some("Bool") }
+    .None
+}
+
+@inline(always)
+priv fn json_array_type_name(elem_tag: u8) -> Option<str> {
+    if elem_tag == 0x15u8 { return .Some("Array(Nullable(String))") }
+    if elem_tag == 0x0Au8 { return .Some("Array(Nullable(Int64))") }
+    if elem_tag == 0x04u8 { return .Some("Array(Nullable(UInt64))") }
+    if elem_tag == 0x0Eu8 { return .Some("Array(Nullable(Float64))") }
+    if elem_tag == 0x2Du8 { return .Some("Array(Nullable(Bool))") }
+    .None
+}
+
+@inline(always)
+priv fn json_disc_index(type_name: str) -> u8 {
+    // Variant names are sorted with the implicit "SharedVariant".
+    if std.text.cmp(type_name, "SharedVariant") == std.Ordering.Greater { 1u8 } else { 0u8 }
+}
+
+/// Classifies one encoded value blob into a dynamic path type, or `None` when the shape must
+/// use the JSON-text fallback.
+@inline(always)
+priv fn json_blob_desc(blob: [u8]) -> Option<JsonDynDesc> {
+    if blob.len == 0u64 { return .None }
+    let tag: u8 = blob[0u64]
+    if json_scalar_type_name(tag) is .Some(type_name) {
+        return .Some(JsonDynDesc {
+            name: "",
+            kind: 0u8,
+            elem_tag: tag,
+            disc: json_disc_index(type_name),
+            type_name: move type_name,
+        })
+    }
+    if tag == 0x1Eu8 && blob.len >= 3u64 && blob[1u64] == 0x23u8 {
+        let elem_tag: u8 = blob[2u64]
+        if json_array_type_name(elem_tag) is .Some(type_name) {
+            return .Some(JsonDynDesc {
+                name: "",
+                kind: 1u8,
+                elem_tag,
+                disc: 0u8,
+                type_name: move type_name,
+            })
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn json_read_varint(blob: [u8], mut at: u64) -> u64 fails { Error } {
+    let result: u64 = 0u64
+    let shift: u8 = 0u8
+    loop {
+        if at >= blob.len { fail json_err("truncated varint in encoded JSON value") }
+        let b: u8 = blob[at]
+        at += 1u64
+        if shift >= 64u8 { fail json_err("varint overflow in encoded JSON value") }
+        result |= (b & 127u8).to_u64() << shift.to_u64()
+        if b < 128u8 { break }
+        shift += 7u8
+    }
+    result
+}
+
+@inline(always)
+priv fn json_push_zero_value(mut out: std.bytes.Bytes, tag: u8) fails { Error } {
+    if tag == 0x15u8 { out.push_byte(0u8) }
+    else if tag == 0x2Du8 { out.push_byte(0u8) }
+    else if tag == 0x0Au8 || tag == 0x04u8 || tag == 0x0Eu8 { out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) }
+    else { fail json_err("unsupported array element type") }
+}
+
+/// Appends one `Array(Nullable(T))` value (already in Field-blob form) as columnar buffers:
+/// cumulative offset, null flags, and flattened inner values.
+@inline(always)
+priv fn json_append_array_column(
+    mut st: JsonDynState,
+    blob: [u8],
+    elem_tag: u8,
+) fails { Error } {
+    if blob.len < 4u64 || blob[0u64] != 0x1Eu8 || blob[1u64] != 0x23u8 || blob[2u64] != elem_tag {
+        fail json_err("mixed array value type in a JSON column block")
+    }
+    let at: u64 = 3u64
+    let count: u64 = json_read_varint(blob, mut at)?
+    st.present += 1u64
+    st.present_elems += count
+    st.offs.push_u64_le(st.present_elems)
+    for _ in 0u64..count {
+        if at >= blob.len { fail json_err("truncated array element in encoded JSON value") }
+        let flag: u8 = blob[at]
+        at += 1u64
+        if flag == 1u8 {
+            st.nulls.push_byte(1u8)
+            json_push_zero_value(mut st.vals, elem_tag)?
+        } else if flag == 0u8 {
+            st.nulls.push_byte(0u8)
+            if elem_tag == 0x15u8 {
+                let start: u64 = at
+                let raw_len: u64 = json_read_varint(blob, mut at)?
+                if raw_len > blob.len - at { fail json_err("truncated string in encoded JSON value") }
+                at += raw_len
+                st.vals.push_bytes(blob[start..at])
+            } else if elem_tag == 0x2Du8 {
+                if at + 1u64 > blob.len { fail json_err("truncated bool in encoded JSON value") }
+                st.vals.push_bytes(blob[at..at + 1u64])
+                at += 1u64
+            } else {
+                if at + 8u64 > blob.len { fail json_err("truncated number in encoded JSON value") }
+                st.vals.push_bytes(blob[at..at + 8u64])
+                at += 8u64
+            }
+        } else {
+            fail json_err("invalid nullable array flag")
+        }
+    }
+}
+
+@inline(always)
+priv fn json_bytes_eq_str(slice: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if slice.len != sb.len { return false }
+    for i in 0u64..slice.len {
+        if slice[i] != sb[i] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn json_find_desc(descs: Vec<JsonDynDesc>, path: [u8]) -> Option<u64> {
+    for i in 0u64..descs.len() {
+        if json_bytes_eq_str(path, descs[i].name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Builds a native V2 block for a bare `JSON` column with per-path typed dynamic columns.
+/// Returns `false` (leaving `out` untouched) when a block contains mixed types or a nested
+/// shape that the typed fast path does not cover; the caller then uses JSON-text encoding.
+pub fn try_encode_json_native_column(mut out: std.bytes.Bytes, vals: [Value]) -> bool fails { Error } {
+    let n: u64 = vals.len()
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    let all_paths: std.bytes.Bytes = std.bytes.Bytes.new()
+    let all_blobs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let str_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let all_entries: Vec<JsonNativeEntry> = Vec.new()
+    let row_starts: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let descs: Vec<JsonDynDesc> = Vec.new()
+
+    // Pass 1: parse each row once, storing its path/value blobs, and discover the typed shape of
+    // every dynamic path.
+    for i in 0u64..n {
+        let entry_start: u64 = all_entries.len()
+        path.clear()
+        match vals[i] {
+            .Json(s) => {
+                let bs: [u8] = s
+                json_parse_row_text(bs, mut path, mut all_paths, mut all_blobs, mut all_entries, mut str_buf)?
+            },
+            .Str(s) => {
+                let bs: [u8] = s
+                json_parse_row_text(bs, mut path, mut all_paths, mut all_blobs, mut all_entries, mut str_buf)?
+            },
+            .Null => (),
+            _ => return false,
+        }
+        row_starts.push(entry_start)
+        let rp: [u8] = all_paths.view_of()
+        let rb: [u8] = all_blobs.view_of()
+        for j in entry_start..all_entries.len() {
+            let e: JsonNativeEntry = all_entries[j]
+            let pslice: [u8] = rp[e.path_off..e.path_off + e.path_len]
+            let bslice: [u8] = rb[e.blob_off..e.blob_off + e.blob_len]
+            let Option.Some(info) = json_blob_desc(bslice) else { return false }
+            match json_find_desc(descs, pslice) {
+                .Some(di) => {
+                    if descs[di].kind != info.kind || descs[di].elem_tag != info.elem_tag { return false }
+                }
+                .None => {
+                    let pname: str = try { std.bytes.to_str(pslice)? } catch { std.Malformed { .. } => return false }
+                    let d: JsonDynDesc = JsonDynDesc {
+                        name: move pname,
+                        kind: info.kind,
+                        elem_tag: info.elem_tag,
+                        type_name: info.type_name,
+                        disc: info.disc,
+                    }
+                    descs.push(move d)
+                }
+            }
+        }
+    }
+    row_starts.push(all_entries.len())
+    descs.sort_by(|a: JsonDynDesc, b: JsonDynDesc| -> std.Ordering { std.text.cmp(a.name, b.name) })
+
+    // Allocate per-path column buffers.
+    let states: Vec<JsonDynState> = Vec.with_capacity<JsonDynState>(descs.len())
+    for _ in 0u64..descs.len() {
+        let disc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for _ in 0u64..n { disc.push_byte(255u8) }
+        states.push(JsonDynState {
+            disc: move disc,
+            col: std.bytes.Bytes.new(),
+            offs: std.bytes.Bytes.new(),
+            nulls: std.bytes.Bytes.new(),
+            vals: std.bytes.Bytes.new(),
+            present: 0u64,
+            present_elems: 0u64,
+        })
+    }
+
+    // Pass 2: route stored entries into the typed path columns.
+    let rp: [u8] = all_paths.view_of()
+    let rb: [u8] = all_blobs.view_of()
+    for i in 0u64..n {
+        for j in row_starts[i]..row_starts[i + 1u64] {
+            let e: JsonNativeEntry = all_entries[j]
+            let pslice: [u8] = rp[e.path_off..e.path_off + e.path_len]
+            let bslice: [u8] = rb[e.blob_off..e.blob_off + e.blob_len]
+            let Option.Some(di) = json_find_desc(descs, pslice) else { return false }
+            let dv: [u8] = states[di].disc.view_of()
+            if dv[i] != 255u8 { return false }
+            let d: JsonDynDesc = descs[di]
+            states[di].disc.set(i, d.disc)
+            if d.kind == 0u8 {
+                if bslice.len == 0u64 || bslice[0u64] != d.elem_tag { return false }
+                states[di].col.push_bytes(bslice[1u64..bslice.len])
+            } else {
+                json_append_array_column(mut states[di], bslice, d.elem_tag)?
+            }
+        }
+    }
+
+    // Emit Object V2 structure: sorted paths, each with one typed Dynamic variant.
+    put_u64_le(mut out, 2u64)
+    put_varint(mut out, descs.len())
+    for d in descs { put_str(mut out, d.name) }
+    for d in descs {
+        put_u64_le(mut out, 2u64)
+        put_varint(mut out, 1u64)
+        put_str(mut out, d.type_name)
+        put_u64_le(mut out, 0u64)
+    }
+    // Dynamic column data, then empty shared-data offsets.
+    for pi in 0u64..descs.len() {
+        let d: JsonDynDesc = descs[pi]
+        let st: JsonDynState = states[pi]
+        out.push_bytes(st.disc.view_of())
+        if d.kind == 0u8 {
+            out.push_bytes(st.col.view_of())
+        } else {
+            out.push_bytes(st.offs.view_of())
+            out.push_bytes(st.nulls.view_of())
+            out.push_bytes(st.vals.view_of())
+        }
+    }
+    for _ in 0u64..n { out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) }
+    true
+}

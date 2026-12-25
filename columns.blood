@@ -341,12 +341,7 @@ priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> ne
         }
         .Json => {
             for _ in 0u64..n {
-                let v: Value = read_string_value(mut c)?
-                match move v {
-                    .Str(text) => out.push(Value.Json(move text)),
-                    .Bytes(_) => fail Error.Protocol("JSON column value is not valid UTF-8"),
-                    _ => fail Error.Protocol("unexpected decoded value in JSON column"),
-                }
+                out.push(read_json_value(mut c)?)
             }
         }
         .LowCardinality { inner: inner_box } => {
@@ -428,7 +423,11 @@ priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block) fails { Error
         if n_rows > 0u64 {
             let spec: TypeSpec = parse_type_name(col.type_name)?
             let data_slice: [Value] = col.data.view_of()
-            encode_column(mut out, spec, data_slice)?
+            if spec is .Json && col.type_name == "JSON" && try_encode_json_native_column(mut out, data_slice)? {
+                ()
+            } else {
+                encode_column(mut out, spec, data_slice)?
+            }
         }
     }
 }
@@ -924,8 +923,7 @@ priv fn encode_column_data(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Valu
         }
         .Json => {
             for i in 0u64..vals.len() {
-                let v: Value = vals[i].clone()
-                match v {
+                match vals[i] {
                     .Json(text) => put_str(mut out, text),
                     .Str(text) => put_str(mut out, text),
                     .Null => put_str(mut out, "{}"),

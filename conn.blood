@@ -443,6 +443,22 @@ priv fn read_string_value(mut c: Conn) -> Value needs { std.sys.Net, std.sys.Pol
     out
 }
 
+/// Reads one JSON column cell as [[Value.Json]], avoiding an intermediate [[Value.Str]].
+priv fn read_json_value(mut c: Conn) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let n: u64 = read_varint(mut c)?
+    if n > MAX_FIELD_BYTES { fail Error.Protocol("JSON field too large: ${n} bytes") }
+    if n == 0u64 { return Value.Json("") }
+    conn_need(mut c, n)?
+    let view: [u8] = c.rx.view_range(c.pos, c.pos + n)
+    let parsed: Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(view)?) } catch { e => .Err(e) }
+    let out: Value = match parsed {
+        .Ok(s) => Value.Json(move s),
+        .Err(_) => fail Error.Protocol("JSON column value is not valid UTF-8"),
+    }
+    c.pos += n
+    out
+}
+
 priv fn read_str(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let n: u64 = read_varint(mut c)?
     if n > MAX_FIELD_BYTES { fail Error.Protocol("string field too large: ${n} bytes") }

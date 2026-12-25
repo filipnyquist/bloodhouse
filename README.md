@@ -544,14 +544,14 @@ a `(id UInt64, payload JSON)` Memory table, 200,000 rows of a 113-byte nested pa
 
 | Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
 |---|---|---|
-| `INSERT` | **92 ms** (~2.2M rows/s, ~235 MiB/s payload) | 21 ms (~9.5M rows/s) |
+| `INSERT` | **82 ms** (~2.4M rows/s, ~264 MiB/s payload) | 21 ms (~9.5M rows/s) |
 | `SELECT` buffered (`ORDER BY id`) | **78 ms** (~2.5M rows/s, ~278 MiB/s payload) | 11 ms (~18M rows/s) |
 
 `INSERT` uses the native typed-path encoder: the client parses each row once, groups values into
 per-path typed dynamic columns (`String`, `Int64`, `UInt64`, `Float64`, `Bool`,
 `Array(Nullable(T))`) and writes an `ObjectSerializationVersion::V2` block, eliminating
 ClickHouse's per-row JSON text deserializer. That cuts JSON insert time from ~182 ms with the
-JSON-text wire fallback to ~90 ms (~2x); blocks containing mixed types, nested arrays/objects, or
+JSON-text wire fallback to ~82 ms (~2.2x); blocks containing mixed types, nested arrays/objects, or
 other unsupported shapes transparently fall back to JSON-text blocks. Debug builds (`blood test`
 without `--release`) spend substantially more CPU in the client parser; set
 `Config.json_native = false` (or `cfg.json_native = false`) to use JSON-text blocks instead

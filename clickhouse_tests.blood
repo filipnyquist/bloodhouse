@@ -1692,9 +1692,10 @@ test "live top-level Variant column decodes" {
         if url.is_empty() { return }
         let conn: Conn = connect(Config.from_url(url)?)?
         defer conn.close()
-        let res: QueryResult = conn.query("SELECT CAST(toUInt64(42) AS Variant(String, UInt64)) AS v")?
+        let res: QueryResult = conn.query("SELECT CAST(toUInt64(42) AS Variant(String, UInt64)) AS v, CAST(toUInt64(7) AS Dynamic) AS d")?
         let rows: Vec<Vec<Value>> = res.rows()
         assert rows.len() == 1u64
         assert rows[0u64][0u64] == Value.UInt(42u64)
+        assert rows[0u64][1u64] == Value.UInt(7u64)
     }
 }

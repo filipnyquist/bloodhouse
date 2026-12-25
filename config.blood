@@ -40,6 +40,9 @@ pub struct Config {
     pub insert_block_rows: u64 = 8192u64,
     /// Block compression method for queries and inserts (wire format `Compression` flag).
     pub compression: Compression = .None,
+    /// Use the client-side native JSON read/write fast paths (set `false` to use JSON-text
+    /// blocks instead, e.g. to avoid client parser CPU in debug builds).
+    pub json_native: bool = true,
     /// Session settings applied to every query; per-query settings override these.
     pub settings: Vec<Setting> = [],
 }
@@ -64,6 +67,8 @@ impl std.Show for Config {
         s.push_u64(x.insert_block_rows)
         s.push(", compression: ")
         std.Show.show(x.compression, mut s)
+        s.push(", json_native: ")
+        if x.json_native { s.push("true") } else { s.push("false") }
         s.push(", settings: ")
         std.Show.show(x.settings, mut s)
         s.push(" }")

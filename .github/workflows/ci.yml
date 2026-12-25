@@ -109,6 +109,13 @@ jobs:
           CLICKHOUSE_TEST_CA: ${{ runner.temp }}/ch-certs/ca.crt
         run: blood test
 
+      - name: Integration tests (release)
+        env:
+          CLICKHOUSE_TEST_URL: clickhouse://blood:blood@127.0.0.1:19000/default
+          CLICKHOUSE_TEST_TLS_URL: clickhouses://blood:blood@localhost:19440/default
+          CLICKHOUSE_TEST_CA: ${{ runner.temp }}/ch-certs/ca.crt
+        run: blood test --release
+
       - name: Dump ClickHouse logs on failure
         if: failure()
         run: |

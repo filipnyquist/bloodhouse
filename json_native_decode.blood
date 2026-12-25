@@ -1,0 +1,952 @@
+/// Native binary decoding of ClickHouse JSON columns (Object V1/V2, typed and dynamic paths).
+namespace clickhouse;
+
+priv struct JsonReadState {
+    priv string_mode: bool,
+    priv typed: Vec<(str, NativeColState)>,
+    priv dyn_paths: Vec<str>,
+    priv dyn_cols: Vec<DynamicReadState>,
+}
+
+priv struct DynamicReadState {
+    priv names: Vec<str>,
+    priv cols: Vec<NativeColState>,
+}
+
+priv enum NativeColState {
+    Standard(TypeSpec),
+    Json(JsonReadState),
+    Dynamic(DynamicReadState),
+    Nullable { inner: Box<NativeColState> },
+    Array { inner: Box<NativeColState> },
+    Tuple { items: Vec<NativeColState> },
+    Map { key: Box<NativeColState>, value: Box<NativeColState> },
+    LowCardinality { inner: Box<NativeColState> },
+}
+
+priv const OBJ_V1: u64 = 0u64;
+priv const OBJ_STRING: u64 = 1u64;
+priv const OBJ_V2: u64 = 2u64;
+priv const DYN_V1: u64 = 1u64;
+priv const DYN_V2: u64 = 2u64;
+
+@inline(always)
+priv fn nj_trim(s: str) -> str { s.trim() }
+
+@inline(always)
+priv fn nj_starts(name: str, prefix: str) -> bool { name.starts_with(prefix) }
+
+priv fn nj_wrap(name: str, prefix: str) -> Option<str> {
+    let n: u64 = name.len()
+    let p: u64 = prefix.len()
+    if n > p && nj_starts(name, prefix) && name.byte(n - 1u64) == 41u8 {
+        .Some(name[p..(n - 1u64)].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn nj_split_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    let depth: u64 = 0u64
+    let in_quote: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_quote {
+            if escaped { escaped = false }
+            else if c == 92u8 { escaped = true }
+            else if c == 39u8 { in_quote = false }
+        } else if c == 39u8 { in_quote = true }
+        else if c == 40u8 { depth += 1u64 }
+        else if c == 41u8 { if depth > 0u64 { depth -= 1u64 } }
+        else if c == 44u8 && depth == 0u64 {
+            out.push(s[start..i].trim())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        let last: str = s[start..n].trim()
+        if last.len() > 0u64 || out.len() > 0u64 { out.push(last) }
+    }
+    out
+}
+
+priv fn nj_tuple_elem_type(arg: str) -> str {
+    let t: str = nj_trim(arg)
+    let n: u64 = t.len()
+    let depth: u64 = 0u64
+    let first_space: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = t.byte(i)
+        if c == 40u8 { depth += 1u64 }
+        else if c == 41u8 { if depth > 0u64 { depth -= 1u64 } }
+        else if (c == 32u8 || c == 9u8) && depth == 0u64 && first_space == n { first_space = i }
+        i += 1u64
+    }
+    if first_space < n {
+        let name: str = t[0u64..first_space]
+        let rest: str = nj_trim(t[(first_space + 1u64)..n])
+        let ident: bool = name.len() > 0u64
+        for j in 0u64..name.len() {
+            let c: u8 = name.byte(j)
+            if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { ident = false }
+        }
+        if ident && rest.len() > 0u64 { return rest }
+    }
+    t
+}
+
+@inline(always)
+priv fn nj_spec_contains_json_dynamic(name: str) -> bool {
+    std.text.contains(name, "JSON") || std.text.contains(name, "Dynamic")
+}
+
+priv fn nj_json_typed_paths(inner: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let args: Vec<str> = nj_split_args(inner)
+    for arg in args {
+        let a: str = nj_trim(arg)
+        if a.len() == 0u64 || a.starts_with("SKIP") { continue }
+        // Settings such as max_dynamic_types=16 contain '='.
+        let has_eq: bool = std.text.contains(a, "=")
+        if has_eq { continue }
+        let n: u64 = a.len()
+        let depth: u64 = 0u64
+        let sp: u64 = n
+        let i: u64 = 0u64
+        while i < n {
+            let c: u8 = a.byte(i)
+            if c == 40u8 { depth += 1u64 }
+            else if c == 41u8 { if depth > 0u64 { depth -= 1u64 } }
+            else if (c == 32u8 || c == 9u8) && depth == 0u64 { sp = i; break }
+            i += 1u64
+        }
+        if sp < n {
+            let path: str = a[0u64..sp].trim()
+            let ty: str = nj_trim(a[(sp + 1u64)..n])
+            if path.len() > 0u64 && ty.len() > 0u64 { out.push((path, ty)) }
+        }
+    }
+    out
+}
+
+/// Reads native prefix state for one column type name (recursing into JSON/Dynamic types).
+priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let s: str = nj_trim(type_name)
+    if s == "JSON" || nj_wrap(s, "JSON(") is .Some(_) {
+        let typed_names: Vec<(str, str)> = []
+        if nj_wrap(s, "JSON(") is .Some(inner) { typed_names = nj_json_typed_paths(inner) }
+        let version: u64 = read_u64(mut c)?
+        if version == OBJ_STRING {
+            return .Json(JsonReadState {
+                string_mode: true,
+                typed: [],
+                dyn_paths: [],
+                dyn_cols: [],
+            })
+        }
+        if version == OBJ_V1 {
+            let _legacy: u64 = read_varint(mut c)?
+        } else if version != OBJ_V2 {
+            fail Error.Unsupported("unsupported JSON native serialization version ${version}")
+        }
+        let npaths: u64 = read_varint(mut c)?
+        let dyn_paths: Vec<str> = Vec.with_capacity<str>(npaths)
+        for _ in 0u64..npaths { dyn_paths.push(read_str(mut c)?) }
+        typed_names.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { std.text.cmp(a.0, b.0) })
+        let typed: Vec<(str, NativeColState)> = Vec.with_capacity<(str, NativeColState)>(typed_names.len())
+        for i in 0u64..typed_names.len() {
+            let pname: str = typed_names[i].0.clone()
+            let tname: str = typed_names[i].1.clone()
+            let st: NativeColState = read_native_col_state(mut c, tname)?
+            typed.push((pname, move st))
+        }
+        let dyn_cols: Vec<DynamicReadState> = Vec.with_capacity<DynamicReadState>(npaths)
+        for _ in 0u64..npaths { dyn_cols.push(read_dynamic_state(mut c)?) }
+        return .Json(JsonReadState { string_mode: false, typed: move typed, dyn_paths, dyn_cols: move dyn_cols })
+    }
+    if s == "Dynamic" || nj_starts(s, "Dynamic(") {
+        return .Dynamic(read_dynamic_state(mut c)?)
+    }
+    if nj_wrap(s, "Nullable(") is .Some(inner) {
+        let st: NativeColState = read_native_col_state(mut c, inner)?
+        return .Nullable { inner: Box.new(move st) }
+    }
+    if nj_wrap(s, "Array(") is .Some(inner) {
+        let st: NativeColState = read_native_col_state(mut c, inner)?
+        return .Array { inner: Box.new(move st) }
+    }
+    if nj_wrap(s, "LowCardinality(") is .Some(inner) {
+        let st: NativeColState = read_native_col_state(mut c, inner)?
+        return .LowCardinality { inner: Box.new(move st) }
+    }
+    if nj_wrap(s, "Tuple(") is .Some(inner) {
+        let raw_args: Vec<str> = nj_split_args(inner)
+        let items: Vec<NativeColState> = Vec.with_capacity<NativeColState>(raw_args.len())
+        for a in raw_args {
+            let t: str = nj_tuple_elem_type(a)
+            let st: NativeColState = read_native_col_state(mut c, t)?
+            items.push(move st)
+        }
+        return .Tuple { items: move items }
+    }
+    if nj_wrap(s, "Map(") is .Some(inner) {
+        let raw_args: Vec<str> = nj_split_args(inner)
+        if raw_args.len() != 2u64 { fail Error.Protocol("malformed Map type: ${s}") }
+        let ks: NativeColState = read_native_col_state(mut c, raw_args[0u64])?
+        let vs: NativeColState = read_native_col_state(mut c, raw_args[1u64])?
+        return .Map { key: Box.new(move ks), value: Box.new(move vs) }
+    }
+    .Standard(parse_type_name(s)?)
+}
+
+priv fn read_dynamic_state(mut c: Conn) -> DynamicReadState needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let ver: u64 = read_u64(mut c)?
+    if ver == DYN_V1 {
+        let _legacy: u64 = read_varint(mut c)?
+    } else if ver != DYN_V2 {
+        fail Error.Unsupported("unsupported Dynamic native serialization version ${ver}")
+    }
+    let ntypes: u64 = read_varint(mut c)?
+    let names: Vec<str> = Vec.with_capacity<str>(ntypes + 1u64)
+    for _ in 0u64..ntypes { names.push(read_str(mut c)?) }
+    names.push("SharedVariant")
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let mode: u64 = read_u64(mut c)?
+    if mode != 0u64 { fail Error.Unsupported("unsupported Variant discriminators mode ${mode}") }
+    let cols: Vec<NativeColState> = Vec.with_capacity<NativeColState>(names.len())
+    for i in 0u64..names.len() {
+        if names[i] == "SharedVariant" {
+            cols.push(NativeColState.Standard(TypeSpec.String))
+        } else {
+            let st: NativeColState = read_native_col_state(mut c, names[i])?
+            cols.push(move st)
+        }
+    }
+    DynamicReadState { names, cols }
+}
+
+// ── SharedVariant blob decoding ─────────────────────────────────────────────
+
+priv fn nj_read_leb(data: [u8], at: u64) -> (u64, u64) fails { Error } {
+    let r: u64 = 0u64
+    let s: u8 = 0u8
+    let i: u64 = at
+    loop {
+        if i >= data.len { fail Error.Protocol("truncated shared variant varint") }
+        let b: u8 = data[i]
+        i += 1u64
+        if s >= 64u8 { fail Error.Protocol("shared variant varint overflow") }
+        r |= (b & 127u8).to_u64() << s.to_u64()
+        if b < 128u8 { break }
+        s += 7u8
+    }
+    (r, i)
+}
+
+priv fn nj_read_leb_str(data: [u8], at: u64) -> (str, u64) fails { Error } {
+    let (len, at2): (u64, u64) = nj_read_leb(data, at)?
+    if len > data.len - at2 { fail Error.Protocol("truncated shared variant string") }
+    let raw: [u8] = data[at2..at2 + len]
+    let s: str = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail Error.Protocol("invalid UTF-8 in shared variant string") }
+    (s, at2 + len)
+}
+
+priv fn nj_skip_type(data: [u8], at0: u64) -> u64 fails { Error } {
+    let (tag, at2): (u64, u64) = nj_read_leb(data, at0)?
+    let at: u64 = at2
+    if tag == 0x15u64 || tag == 0x04u64 || tag == 0x0Au64 || tag == 0x0Eu64 || tag == 0x2Du64 || tag == 0x00u64 || tag == 0x0Du64 {
+        return at
+    }
+    if tag == 0x16u64 {
+        let (w, a2): (u64, u64) = nj_read_leb(data, at)?
+        return a2
+    }
+    if tag == 0x23u64 || tag == 0x1Eu64 {
+        return nj_skip_type(data, at)?
+    }
+    if tag == 0x1Fu64 || tag == 0x20u64 {
+        let (cnt, a2): (u64, u64) = nj_read_leb(data, at)?
+        at = a2
+        for _ in 0u64..cnt {
+            if tag == 0x20u64 { let (_, a3): (str, u64) = nj_read_leb_str(data, at)?; at = a3 }
+            at = nj_skip_type(data, at)?
+        }
+        return at
+    }
+    if tag == 0x30u64 {
+        if at >= data.len { fail Error.Protocol("truncated JSON shared type") }
+        at += 1u64 // version
+        let (_, a1): (u64, u64) = nj_read_leb(data, at)?; at = a1 // max_dynamic_paths
+        if at >= data.len { fail Error.Protocol("truncated JSON shared type") }
+        at += 1u64 // max_dynamic_types
+        let (nt, a2): (u64, u64) = nj_read_leb(data, at)?; at = a2
+        for _ in 0u64..nt {
+            let (_, a3): (str, u64) = nj_read_leb_str(data, at)?; at = a3
+            at = nj_skip_type(data, at)?
+        }
+        let (ns, a4): (u64, u64) = nj_read_leb(data, at)?; at = a4
+        for _ in 0u64..ns { let (_, a5): (str, u64) = nj_read_leb_str(data, at)?; at = a5 }
+        let (nr, a6): (u64, u64) = nj_read_leb(data, at)?; at = a6
+        for _ in 0u64..nr { let (_, a7): (str, u64) = nj_read_leb_str(data, at)?; at = a7 }
+        return at
+    }
+    if tag == 0x2Bu64 { return at + 1u64 }
+    fail Error.Unsupported("unsupported shared variant type tag ${tag}")
+}
+
+priv fn nj_decode_shared_type(data: [u8], at: u64, tag: u64) -> (Value, u64) fails { Error } {
+    if tag == 0x00u64 { return (Value.Null, at) }
+    if tag == 0x15u64 {
+        let (s, a): (str, u64) = nj_read_leb_str(data, at)?
+        return (Value.Str(s), a)
+    }
+    if tag == 0x16u64 {
+        let (w, a1): (u64, u64) = nj_read_leb(data, at)?
+        if w > data.len - a1 { fail Error.Protocol("truncated fixed string") }
+        return (value_from_bytes(std.slice.to_vec(data[a1..a1 + w])), a1 + w)
+    }
+    if tag == 0x2Du64 {
+        if at >= data.len { fail Error.Protocol("truncated bool") }
+        return (Value.Bool(data[at] != 0u8), at + 1u64)
+    }
+    if tag == 0x0Au64 || tag == 0x04u64 || tag == 0x0Eu64 {
+        if at + 8u64 > data.len { fail Error.Protocol("truncated scalar") }
+        let bytes: Vec<u8> = std.slice.to_vec(data[at..at + 8u64])
+        let view: [u8] = bytes.view_of()
+        if tag == 0x0Au64 { return (Value.Int(std.bytes.load_u64_le(view, 0u64).to_i64()), at + 8u64) }
+        if tag == 0x04u64 { return (Value.UInt(std.bytes.load_u64_le(view, 0u64)), at + 8u64) }
+        return (Value.Float(std.f64.from_bits(std.bytes.load_u64_le(view, 0u64))), at + 8u64)
+    }
+    if tag == 0x23u64 {
+        let (inner_tag, a1): (u64, u64) = nj_read_leb(data, at)?
+        if a1 >= data.len { fail Error.Protocol("truncated nullable") }
+        let flag: u8 = data[a1]
+        if flag != 0u8 { return (Value.Null, a1 + 1u64) }
+        return nj_decode_shared_type(data, a1 + 1u64, inner_tag)?
+    }
+    if tag == 0x1Eu64 {
+        let (inner_tag, a1): (u64, u64) = nj_read_leb(data, at)?
+        let (cnt, a2): (u64, u64) = nj_read_leb(data, a1)?
+        let items: Vec<Value> = Vec.with_capacity<Value>(cnt)
+        let pos: u64 = a2
+        for _ in 0u64..cnt {
+            let (v, a3): (Value, u64) = nj_decode_shared_type(data, pos, inner_tag)?
+            items.push(move v)
+            pos = a3
+        }
+        return (Value.Array(move items), pos)
+    }
+    if tag == 0x1Fu64 || tag == 0x20u64 {
+        let (cnt, a1): (u64, u64) = nj_read_leb(data, at)?
+        let tags: Vec<u64> = Vec.with_capacity<u64>(cnt)
+        let pos0: u64 = a1
+        for _ in 0u64..cnt {
+            if tag == 0x20u64 {
+                let (_, a2): (str, u64) = nj_read_leb_str(data, pos0)?
+                pos0 = a2
+            }
+            let (t, a3): (u64, u64) = nj_read_leb(data, pos0)?
+            tags.push(t)
+            pos0 = nj_skip_type(data, pos0)?
+        }
+        let items: Vec<Value> = Vec.with_capacity<Value>(cnt)
+        let pos: u64 = pos0
+        for i in 0u64..cnt {
+            let (v, a4): (Value, u64) = nj_decode_shared_type(data, pos, tags[i])?
+            items.push(move v)
+            pos = a4
+        }
+        return (Value.Tuple(move items), pos)
+    }
+    if tag == 0x2Bu64 {
+        if at >= data.len { fail Error.Protocol("truncated dynamic") }
+        let (vtag, a1): (u64, u64) = nj_read_leb(data, at + 1u64)?
+        return nj_decode_shared_type(data, a1, vtag)?
+    }
+    if tag == 0x30u64 {
+        let end_type: u64 = nj_skip_type(data, at)?
+        // JSON value: paths count, then path + dynamic value (type tag + value).
+        let (npaths, a1): (u64, u64) = nj_read_leb(data, end_type)?
+        let entries: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(npaths)
+        let pos: u64 = a1
+        for _ in 0u64..npaths {
+            let (path, a2): (str, u64) = nj_read_leb_str(data, pos)?
+            let (vtag, a3): (u64, u64) = nj_read_leb(data, a2)?
+            let (v, a4): (Value, u64) = nj_decode_shared_type(data, a3, vtag)?
+            entries.push((path, move v))
+            pos = a4
+        }
+        let txt: std.bytes.Bytes = std.bytes.Bytes.new()
+        nj_emit_leaves(mut txt, mut entries)?
+        let s: str = try { txt.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON text") }
+        return (Value.Json(move s), pos)
+    }
+    fail Error.Unsupported("unsupported shared variant type tag ${tag}")
+}
+
+priv fn nj_decode_shared_blob(data: [u8]) -> Value fails { Error } {
+    let (tag, at): (u64, u64) = nj_read_leb(data, 0u64)?
+    let (v, _): (Value, u64) = nj_decode_shared_type(data, at, tag)?
+    v
+}
+
+// ── JSON text emission from decoded path leaves ─────────────────────────────
+
+priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    out.push_byte(34u8)
+    let bytes: [u8] = s
+    let hex: str = "0123456789abcdef"
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == 34u8 { out.push_bytes([92u8, 34u8]) }
+        else if b == 92u8 { out.push_bytes([92u8, 92u8]) }
+        else if b == 8u8 { out.push_bytes([92u8, 98u8]) }
+        else if b == 12u8 { out.push_bytes([92u8, 102u8]) }
+        else if b == 10u8 { out.push_bytes([92u8, 110u8]) }
+        else if b == 13u8 { out.push_bytes([92u8, 114u8]) }
+        else if b == 9u8 { out.push_bytes([92u8, 116u8]) }
+        else if b < 32u8 {
+            out.push_bytes([92u8, 117u8, 48u8, 48u8, hex.byte((b >> 4u8).to_u64()), hex.byte((b & 15u8).to_u64())])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn nj_emit_ref(mut out: std.bytes.Bytes, v: Value) fails { Error } {
+    match v {
+        .Null => out.push_bytes([110u8, 117u8, 108u8, 108u8]),
+        .Bool(b) => if b { out.push_bytes([116u8, 114u8, 117u8, 101u8]) } else { out.push_bytes([102u8, 97u8, 108u8, 115u8, 101u8]) },
+        .UInt(x) => out.push_str(std.text.show<u64>(x)),
+        .Int(x) => out.push_str(std.text.show<i64>(x)),
+        .Float(x) => {
+            if x != x || x > 1.7976931348623157e308f64 || x < -1.7976931348623157e308f64 {
+                out.push_bytes([110u8, 117u8, 108u8, 108u8])
+            } else {
+                out.push_str(std.text.show<f64>(x))
+            }
+        },
+        .Str(s) => nj_escape_string(mut out, s)?,
+        .Bytes(b) => {
+            let s: str = std.text.from_utf8_lossy(b.view_of())
+            nj_escape_string(mut out, s)?
+        },
+        .Array(items) | .Tuple(items) => {
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                nj_emit_ref(mut out, items[i])?
+            }
+            out.push_byte(93u8)
+        },
+        .Map(entries) => {
+            out.push_byte(123u8)
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                match entries[i].0 {
+                    .Str(k) => nj_escape_string(mut out, k)?,
+                    _ => out.push_bytes([34u8, 34u8]),
+                }
+                out.push_byte(58u8)
+                nj_emit_ref(mut out, entries[i].1)?
+            }
+            out.push_byte(125u8)
+        },
+        .Json(s) => out.push_str(s),
+        .Decimal(s) => out.push_str(s),
+        .BigInt(s) => nj_escape_string(mut out, s)?,
+        .Uuid(bytes) => nj_escape_string(mut out, format_uuid(bytes))?,
+        .Date(_) | .DateTime(_) | .DateTime64(_) => out.push_bytes([110u8, 117u8, 108u8, 108u8]),
+    }
+}
+
+priv fn nj_escape_to_str(s: str) -> str fails { Error } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    nj_escape_string(mut b, s)?
+    try { b.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid key text") }
+}
+
+priv struct NnLeaf {
+    priv path: str,
+    priv parts: Vec<str>,
+    priv kind: u8,
+    priv idx: u64,
+}
+
+priv enum NnNode {
+    Leaf { key_json: str, kind: u8, idx: u64 },
+    Branch { key_json: str, children: Vec<NnNode> },
+}
+
+priv fn nn_build(items: Vec<NnLeaf>, depth: u64) -> Vec<NnNode> fails { Error } {
+    let out: Vec<NnNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let seg: str = items[i].parts[depth].clone()
+        let j: u64 = i + 1u64
+        while j < items.len() && items[j].parts[depth] == seg { j += 1u64 }
+        let key_json: str = nj_escape_to_str(seg)?
+        if j == i + 1u64 && depth + 1u64 == items[i].parts.len() {
+            out.push(NnNode.Leaf { key_json, kind: items[i].kind, idx: items[i].idx })
+        } else {
+            let group: Vec<NnLeaf> = items.slice(i, j)
+            let kids: Vec<NnNode> = nn_build(group, depth + 1u64)?
+            out.push(NnNode.Branch { key_json, children: move kids })
+        }
+        i = j
+    }
+    out
+}
+
+priv fn nn_has(children: Vec<NnNode>, row: u64, typed_vals: Vec<Vec<Value>>, dyn_vals: Vec<Vec<Value>>) -> bool {
+    for i in 0u64..children.len() {
+        match children[i] {
+            NnNode.Leaf { key_json: _, kind, idx } => {
+                let v: Value = if kind == 0u8 { typed_vals[idx][row] } else { dyn_vals[idx][row] }
+                if !(v is Value.Null) { return true }
+            },
+            NnNode.Branch { key_json: _, children: kids } => {
+                if nn_has(kids, row, typed_vals, dyn_vals) { return true }
+            },
+        }
+    }
+    false
+}
+
+priv fn nn_emit_children(mut out: std.bytes.Bytes, children: Vec<NnNode>, row: u64, typed_vals: Vec<Vec<Value>>, dyn_vals: Vec<Vec<Value>>) fails { Error } {
+    let first: bool = true
+    for i in 0u64..children.len() {
+        match children[i] {
+            NnNode.Leaf { key_json, kind, idx } => {
+                let v: Value = if kind == 0u8 { typed_vals[idx][row] } else { dyn_vals[idx][row] }
+                if v is Value.Null { continue }
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str(key_json)
+                out.push_byte(58u8)
+                nj_emit_ref(mut out, v)?
+            },
+            NnNode.Branch { key_json, children: kids } => {
+                if !nn_has(kids, row, typed_vals, dyn_vals) { continue }
+                if !first { out.push_byte(44u8) }
+                first = false
+                out.push_str(key_json)
+                out.push_bytes([58u8, 123u8])
+                nn_emit_children(mut out, kids, row, typed_vals, dyn_vals)?
+                out.push_byte(125u8)
+            },
+        }
+    }
+}
+
+/// Emits a JSON object from leaves whose dotted paths are sorted lexicographically.
+priv fn nj_emit_leaves(mut out: std.bytes.Bytes, mut leaves: Vec<(str, Value)>) fails { Error } {
+    if leaves.len() == 0u64 {
+        out.push_bytes([123u8, 125u8])
+        return
+    }
+    leaves.sort_by(|a: (str, Value), b: (str, Value)| -> std.Ordering { std.text.cmp(a.0, b.0) })
+    let keys: Vec<str> = Vec.new()
+    let has: Vec<bool> = [false]
+    out.push_byte(123u8)
+    for li in 0u64..leaves.len() {
+        let path: str = leaves[li].0.clone()
+        let parts: Vec<str> = path.split(".")
+        let last: u64 = parts.len() - 1u64
+        let common: u64 = 0u64
+        while common < keys.len() && common < last && keys[common] == parts[common] { common += 1u64 }
+        while keys.len() > common {
+            out.push_byte(125u8)
+            let _ = keys.pop() ?? ""
+            let _ = has.pop() ?? false
+        }
+        // Emit remaining parts and value.
+        let mid: u64 = common
+        while mid < last {
+            if has[keys.len()] { out.push_byte(44u8) }
+            has[keys.len()] = true
+            nj_escape_string(mut out, parts[mid])?
+            out.push_bytes([58u8, 123u8])
+            keys.push(parts[mid].clone())
+            has.push(false)
+            mid += 1u64
+        }
+        if has[keys.len()] { out.push_byte(44u8) }
+        has[keys.len()] = true
+        nj_escape_string(mut out, parts[last])?
+        out.push_byte(58u8)
+        nj_emit_ref(mut out, leaves[li].1)?
+    }
+    while keys.len() > 0u64 {
+        out.push_byte(125u8)
+        let _ = keys.pop() ?? ""
+        let _ = has.pop() ?? false
+    }
+    out.push_byte(125u8)
+}
+
+// ── Native column data reading ──────────────────────────────────────────────
+
+priv fn nj_read_shared_rows(mut c: Conn, n: u64) -> Vec<Vec<(str, Value)>> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let rows: Vec<Vec<(str, Value)>> = Vec.with_capacity<Vec<(str, Value)>>(n)
+    for _ in 0u64..n { rows.push([]) }
+    if n == 0u64 { return rows }
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+    let prev_end: u64 = 0u64
+    for i in 0u64..n {
+        if offsets[i] < prev_end { fail Error.Protocol("shared data offsets not monotonic") }
+        prev_end = offsets[i]
+    }
+    let total: u64 = prev_end
+    if total == 0u64 { return rows }
+    let paths: Vec<str> = Vec.with_capacity<str>(total)
+    for _ in 0u64..total { paths.push(read_str(mut c)?) }
+    let vals: Vec<Value> = Vec.with_capacity<Value>(total)
+    for _ in 0u64..total {
+        let len: u64 = read_varint(mut c)?
+        let bytes: Vec<u8> = read_bytes_vec(mut c, len)?
+        vals.push(nj_decode_shared_blob(bytes.view_of())?)
+    }
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        let end: u64 = offsets[i]
+        for j in start..end {
+            rows[i].push((paths[j].clone(), vals[j].clone()))
+        }
+        start = end
+    }
+    rows
+}
+
+priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Vec<Value> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let disc: Vec<u8> = read_bytes_vec(mut c, n)?
+    let k: u64 = state.names.len()
+    let counts: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    for i in 0u64..n {
+        let d: u8 = disc[i]
+        if d != 255u8 {
+            if d.to_u64() >= k { fail Error.Protocol("variant discriminator out of range") }
+            counts[d.to_u64()] = counts[d.to_u64()] + 1u64
+        }
+    }
+    let chunks: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(k)
+    for i in 0u64..k {
+        let cnt: u64 = counts[i]
+        if cnt == 0u64 {
+            chunks.push([])
+        } else if state.names[i] == "SharedVariant" {
+            let vals: Vec<Value> = Vec.with_capacity<Value>(cnt)
+            for _ in 0u64..cnt {
+                let len: u64 = read_varint(mut c)?
+                let bytes: Vec<u8> = read_bytes_vec(mut c, len)?
+                vals.push(nj_decode_shared_blob(bytes.view_of())?)
+            }
+            chunks.push(move vals)
+        } else {
+            let vals: Vec<Value> = read_native_col_data(mut c, state.cols[i].clone(), cnt)?
+            chunks.push(move vals)
+        }
+    }
+    let pos: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    for r in 0u64..n {
+        let d: u8 = disc[r]
+        if d == 255u8 {
+            out.push(Value.Null)
+        } else {
+            let di: u64 = d.to_u64()
+            let p: u64 = pos[di]
+            out.push(chunks[di][p].clone())
+            pos[di] = p + 1u64
+        }
+    }
+    out
+}
+
+priv fn read_native_col_data(mut c: Conn, state: NativeColState, n: u64) -> Vec<Value> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    match state {
+        .Standard(spec) => decode_column_data(mut c, spec, n)?,
+        .Json(js) => decode_native_json_data(mut c, js, n)?,
+        .Dynamic(ds) => nj_read_dynamic_data(mut c, ds, n)?,
+        .Nullable { inner } => {
+            let inner_s: NativeColState = inner.view().to_owned()
+            let nulls: Vec<u8> = read_bytes_vec(mut c, n)?
+            let vals: Vec<Value> = read_native_col_data(mut c, inner_s, n)?
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            for i in 0u64..n {
+                if nulls[i] != 0u8 { out.push(Value.Null) } else { out.push(vals[i].clone()) }
+            }
+            out
+        },
+        .Array { inner } => {
+            let inner_s: NativeColState = inner.view().to_owned()
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+            for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+            let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
+            let flat: Vec<Value> = read_native_col_data(mut c, inner_s, total)?
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let start: u64 = 0u64
+            if total > 0u64 || n > 0u64 {
+                for i in 0u64..n {
+                    let end: u64 = offsets[i]
+                    if end < start || end > total { fail Error.Protocol("array offsets not monotonic") }
+                    let row: Vec<Value> = Vec.with_capacity<Value>(end - start)
+                    for j in start..end { row.push(flat[j].clone()) }
+                    out.push(Value.Array(move row))
+                    start = end
+                }
+            }
+            out
+        },
+        .Tuple { items } => {
+            let cols: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(items.len())
+            for j in 0u64..items.len() {
+                cols.push(read_native_col_data(mut c, items[j].clone(), n)?)
+            }
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            for i in 0u64..n {
+                let tup: Vec<Value> = Vec.with_capacity<Value>(cols.len())
+                for j in 0u64..cols.len() { tup.push(cols[j][i].clone()) }
+                out.push(Value.Tuple(move tup))
+            }
+            out
+        },
+        .Map { key, value } => {
+            let ks: NativeColState = key.view().to_owned()
+            let vs: NativeColState = value.view().to_owned()
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+            for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+            let total: u64 = if n == 0u64 { 0u64 } else { offsets[n - 1u64] }
+            let keys: Vec<Value> = read_native_col_data(mut c, ks, total)?
+            let vals: Vec<Value> = read_native_col_data(mut c, vs, total)?
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let start: u64 = 0u64
+            for i in 0u64..n {
+                let end: u64 = offsets[i]
+                let row: Vec<(Value, Value)> = Vec.with_capacity<(Value, Value)>(end - start)
+                for j in start..end { row.push((keys[j].clone(), vals[j].clone())) }
+                out.push(Value.Map(move row))
+                start = end
+            }
+            out
+        },
+        .LowCardinality { inner } => {
+            let inner_s: NativeColState = inner.view().to_owned()
+            let version: u64 = read_u64(mut c)?
+            if version != 1u64 { fail Error.Protocol("unsupported LowCardinality version") }
+            let ser: u64 = read_u64(mut c)?
+            let key_type: u64 = ser & 15u64
+            let index_size: u64 = read_u64(mut c)?
+            let dict: Vec<Value> = read_native_col_data(mut c, inner_s, index_size)?
+            let _num_keys: u64 = read_u64(mut c)?
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            if key_type == 0u64 {
+                for _ in 0u64..n { let k = read_u8(mut c)?.to_u64(); out.push(dict[k].clone()) }
+            } else if key_type == 1u64 {
+                for _ in 0u64..n { let k = read_u16(mut c)?.to_u64(); out.push(dict[k].clone()) }
+            } else if key_type == 2u64 {
+                for _ in 0u64..n { let k = read_u32(mut c)?.to_u64(); out.push(dict[k].clone()) }
+            } else {
+                for _ in 0u64..n { let k = read_u64(mut c)?; out.push(dict[k].clone()) }
+            }
+            out
+        },
+    }
+}
+
+priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Vec<Value> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    if state.string_mode {
+        let out: Vec<Value> = Vec.with_capacity<Value>(n)
+        for _ in 0u64..n { out.push(read_json_value(mut c)?) }
+        return out
+    }
+    let typed_vals: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(state.typed.len())
+    for i in 0u64..state.typed.len() {
+        let col: NativeColState = state.typed[i].1.clone()
+        typed_vals.push(read_native_col_data(mut c, col, n)?)
+    }
+    let dyn_vals: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(state.dyn_cols.len())
+    for i in 0u64..state.dyn_cols.len() {
+        let col: NativeColState = NativeColState.Dynamic(state.dyn_cols[i].clone())
+        dyn_vals.push(read_native_col_data(mut c, col, n)?)
+    }
+    let shared_rows: Vec<Vec<(str, Value)>> = nj_read_shared_rows(mut c, n)?
+    let any_shared: bool = for r in 0u64..n { if shared_rows[r].len() > 0u64 { break true } } else { false }
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !any_shared {
+        // Common case: build the dotted-path tree once for the whole block.
+        let items: Vec<NnLeaf> = Vec.with_capacity<NnLeaf>(state.typed.len() + state.dyn_paths.len())
+        for i in 0u64..state.typed.len() {
+            let p: str = state.typed[i].0.clone()
+            items.push(NnLeaf { parts: p.split("."), path: p, kind: 0u8, idx: i })
+        }
+        for i in 0u64..state.dyn_paths.len() {
+            let p: str = state.dyn_paths[i].clone()
+            items.push(NnLeaf { parts: p.split("."), path: p, kind: 1u8, idx: i })
+        }
+        items.sort_by(|a: NnLeaf, b: NnLeaf| -> std.Ordering { std.text.cmp(a.path, b.path) })
+        if items.len() > 0u64 {
+            let tree: Vec<NnNode> = nn_build(items, 0u64)?
+            for r in 0u64..n {
+                buf.clear()
+                buf.push_byte(123u8)
+                nn_emit_children(mut buf, tree, r, typed_vals, dyn_vals)?
+                buf.push_byte(125u8)
+                let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
+                out.push(Value.Json(move text))
+            }
+            return out
+        }
+    }
+    for r in 0u64..n {
+        let leaves: Vec<(str, Value)> = Vec.with_capacity<(str, Value)>(state.typed.len() + state.dyn_paths.len() + shared_rows[r].len())
+        for i in 0u64..state.typed.len() {
+            let v: Value = typed_vals[i][r].clone()
+            if !(v is Value.Null) { leaves.push((state.typed[i].0.clone(), move v)) }
+        }
+        for i in 0u64..state.dyn_paths.len() {
+            let v: Value = dyn_vals[i][r].clone()
+            if !(v is Value.Null) { leaves.push((state.dyn_paths[i].clone(), move v)) }
+        }
+        for i in 0u64..shared_rows[r].len() {
+            let v: Value = shared_rows[r][i].1.clone()
+            if !(v is Value.Null) { leaves.push((shared_rows[r][i].0.clone(), move v)) }
+        }
+        buf.clear()
+        nj_emit_leaves(mut buf, mut leaves)?
+        let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
+        out.push(Value.Json(move text))
+    }
+    out
+}
+
+// ── Skipping native column data (cancel drain) ──────────────────────────────
+
+priv fn nj_skip_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let disc: Vec<u8> = read_bytes_vec(mut c, n)?
+    let k: u64 = state.names.len()
+    let counts: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    for i in 0u64..n {
+        let d: u8 = disc[i]
+        if d != 255u8 {
+            if d.to_u64() >= k { fail Error.Protocol("variant discriminator out of range") }
+            counts[d.to_u64()] = counts[d.to_u64()] + 1u64
+        }
+    }
+    for i in 0u64..k {
+        let cnt: u64 = counts[i]
+        if cnt == 0u64 { continue }
+        if state.names[i] == "SharedVariant" {
+            for _ in 0u64..cnt {
+                let len: u64 = read_varint(mut c)?
+                skip_bytes(mut c, len)?
+            }
+        } else {
+            skip_native_col_data(mut c, state.cols[i].clone(), cnt)?
+        }
+    }
+}
+
+priv fn skip_native_col_data(mut c: Conn, state: NativeColState, n: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    match state {
+        .Standard(spec) => skip_column_data(mut c, spec, n)?,
+        .Json(js) => {
+            if js.string_mode {
+                for _ in 0u64..n {
+                    let len: u64 = read_varint(mut c)?
+                    skip_bytes(mut c, len)?
+                }
+            } else {
+                for i in 0u64..js.typed.len() {
+                    skip_native_col_data(mut c, js.typed[i].1.clone(), n)?
+                }
+                for i in 0u64..js.dyn_cols.len() {
+                    let col: NativeColState = NativeColState.Dynamic(js.dyn_cols[i].clone())
+                    skip_native_col_data(mut c, col, n)?
+                }
+                if n > 0u64 {
+                    let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
+                    for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
+                    let total: u64 = offsets[n - 1u64]
+                    for _ in 0u64..total {
+                        let len: u64 = read_varint(mut c)?
+                        skip_bytes(mut c, len)?
+                    }
+                    for _ in 0u64..total {
+                        let len: u64 = read_varint(mut c)?
+                        skip_bytes(mut c, len)?
+                    }
+                }
+            }
+        },
+        .Dynamic(ds) => nj_skip_dynamic_data(mut c, ds, n)?,
+        .Nullable { inner } => {
+            skip_bytes(mut c, n)?
+            skip_native_col_data(mut c, inner.view().to_owned(), n)?
+        },
+        .Array { inner } => {
+            if n > 0u64 {
+                let total: u64 = skip_array_and_total(mut c, n)?
+                skip_native_col_data(mut c, inner.view().to_owned(), total)?
+            }
+        },
+        .Tuple { items } => {
+            for i in 0u64..items.len() { skip_native_col_data(mut c, items[i].clone(), n)? }
+        },
+        .Map { key, value } => {
+            if n > 0u64 {
+                let total: u64 = skip_array_and_total(mut c, n)?
+                skip_native_col_data(mut c, key.view().to_owned(), total)?
+                skip_native_col_data(mut c, value.view().to_owned(), total)?
+            }
+        },
+        .LowCardinality { inner } => {
+            let _v: u64 = read_u64(mut c)?
+            let ser: u64 = read_u64(mut c)?
+            let index_size: u64 = read_u64(mut c)?
+            skip_native_col_data(mut c, inner.view().to_owned(), index_size)?
+            let _num: u64 = read_u64(mut c)?
+            let key_type: u64 = ser & 15u64
+            let w: u64 = if key_type == 0u64 { 1u64 } else if key_type == 1u64 { 2u64 } else if key_type == 2u64 { 4u64 } else { 8u64 }
+            skip_bytes(mut c, n * w)?
+        },
+    }
+}
+
+priv fn skip_array_and_total(mut c: Conn, n: u64) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        let x: u64 = read_u64(mut c)?
+        if i + 1u64 == n { total = x }
+    }
+    if total > 100_000_000_000u64 { fail Error.Protocol("array offsets out of range") }
+    total
+}

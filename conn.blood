@@ -94,6 +94,7 @@ pub linear struct Conn {
     priv insert_block_rows: u64,
     priv base_settings: Vec<Setting>,
     priv compression: Compression,
+    priv json_native: bool,
     priv in_compressed: bool,
     priv raw_rx: std.bytes.Bytes,
     priv raw_pos: u64,
@@ -317,9 +318,9 @@ priv fn write_data_block(mut c: Conn, block: Block) fails { Error } {
     put_varint(mut c.tx, CLIENT_DATA)
     if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
     if comp_on(c) {
-        encode_compressed_block(mut c.tx, c.revision, block, c.compression)?
+        encode_compressed_block(mut c.tx, c.revision, block, c.compression, c.json_native)?
     } else {
-        encode_block(mut c.tx, c.revision, block)?
+        encode_block(mut c.tx, c.revision, block, c.json_native)?
     }
 }
 
@@ -640,8 +641,13 @@ priv fn skip_block(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
             if custom != 0u8 { fail Error.Unsupported("custom/sparse column serialization is not supported") }
         }
         if n_rows > 0u64 {
-            let spec: TypeSpec = parse_type_name(type_name)?
-            skip_column(mut c, spec, n_rows)?
+            if nj_spec_contains_json_dynamic(type_name) {
+                let state: NativeColState = read_native_col_state(mut c, type_name)?
+                skip_native_col_data(mut c, state, n_rows)?
+            } else {
+                let spec: TypeSpec = parse_type_name(type_name)?
+                skip_column(mut c, spec, n_rows)?
+            }
         }
     }
 }
@@ -846,6 +852,7 @@ priv fn finish_connect(config: Config, move transport: Transport) -> Conn needs 
         insert_block_rows: config.insert_block_rows,
         base_settings: config.settings.clone(),
         compression: config.compression,
+        json_native: config.json_native,
         in_compressed: false,
         raw_rx: std.bytes.Bytes.new(),
         raw_pos: 0u64,
@@ -933,17 +940,6 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 
 // ── Query packet and result loop ────────────────────────────────────────────
 
-priv fn settings_has(settings: [Setting], name: str) -> bool {
-    for i in 0u64..settings.len() {
-        if settings[i].name == name { return true }
-    }
-    false
-}
-
-priv fn server_supports_json_text(c: Conn) -> bool {
-    c.server.version_major > 24u64 || (c.server.version_major == 24u64 && c.server.version_minor >= 8u64)
-}
-
 priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
@@ -951,13 +947,10 @@ priv fn send_query_packet(mut c: Conn, sql: str, settings: [Setting], params: [Q
     put_str(mut c.tx, "") // query_id
     if c.revision >= REV_CLIENT_INFO { write_client_info(mut c) }
     // Our revision always serializes settings as strings.
-    if server_supports_json_text(c) {
-        let json_setting: str = "output_format_native_write_json_as_string"
-        if !settings_has(c.base_settings.view_of(), json_setting) && !settings_has(settings, json_setting) {
-            put_str(mut c.tx, json_setting)
-            put_u8(mut c.tx, 0u8)
-            put_str(mut c.tx, "1")
-        }
+    if !c.json_native {
+        put_str(mut c.tx, "output_format_native_write_json_as_string")
+        put_u8(mut c.tx, 0u8)
+        put_str(mut c.tx, "1")
     }
     write_setting_pairs(mut c, c.base_settings.view_of(), 0u8)
     write_setting_pairs(mut c, settings, 0u8)

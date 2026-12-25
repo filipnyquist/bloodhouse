@@ -5,6 +5,8 @@
 /// streaming client pass and lets the server ingest columnar data directly.
 namespace clickhouse;
 
+priv const JSON_NATIVE_MAX_DEPTH: u64 = 128u64;
+
 @derive(Copy)
 priv struct JsonNativeEntry {
     priv path_off: u64,
@@ -104,13 +106,10 @@ priv fn json_parse_string_into(mut cur: JsonCursor, mut dst: std.bytes.Bytes) fa
         }
         if b < 32u8 { fail json_err("unescaped control character in string") }
         if b != 92u8 {
-            let run_start: u64 = cur.pos
-            while cur.pos < n {
-                let c: u8 = cur.text[cur.pos]
-                if c == 34u8 || c == 92u8 || c < 32u8 { break }
-                cur.pos += 1u64
-            }
-            dst.push_bytes(cur.text[run_start..cur.pos])
+            // SIMD scan to the next byte needing JSON escaping (quote, backslash, control).
+            let stop: u64 = std.json.find_escape(cur.text, cur.pos)
+            dst.push_bytes(cur.text[cur.pos..stop])
+            cur.pos = stop
             continue
         }
         cur.pos += 1u64
@@ -320,17 +319,20 @@ priv fn json_skip_string(mut cur: JsonCursor) fails { Error } {
     json_expect(mut cur, 34u8)?
     let n: u64 = cur.text.len
     while cur.pos < n {
-        let b: u8 = cur.text[cur.pos]
+        let stop: u64 = std.json.find_escape(cur.text, cur.pos)
+        if stop >= n { fail json_err("unterminated string") }
+        let b: u8 = cur.text[stop]
         if b == 34u8 {
-            cur.pos += 1u64
+            cur.pos = stop + 1u64
             return
         }
         if b == 92u8 {
-            cur.pos += 1u64
-            if cur.pos >= n { fail json_err("unterminated escape") }
-            // A \u escape leaves its hex digits (none are a quote or backslash) to the scan.
+            if stop + 2u64 > n { fail json_err("unterminated escape") }
+            cur.pos = stop + 2u64
+            continue
         }
-        cur.pos += 1u64
+        // Unescaped control byte: leave validation to the full parse pass.
+        cur.pos = stop + 1u64
     }
     fail json_err("unterminated string")
 }
@@ -501,7 +503,8 @@ priv fn json_try_parse_scalar_array(mut cur: JsonCursor, mut out: std.bytes.Byte
 }
 
 @inline(always)
-priv fn json_parse_array_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+priv fn json_parse_array_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth >= JSON_NATIVE_MAX_DEPTH { fail json_err("nesting too deep") }
     if json_try_parse_scalar_array(mut cur, mut out, mut str_buf)? { return }
     json_expect(mut cur, 91u8)?
     json_skip_ws(mut cur)
@@ -517,7 +520,7 @@ priv fn json_parse_array_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut
     while true {
         json_skip_ws(mut cur)
         starts.push(elems.len())
-        json_parse_value_into(mut cur, mut elems, mut str_buf)?
+        json_parse_value_into(mut cur, mut elems, mut str_buf, depth + 1u64)?
         count += 1u64
         json_skip_ws(mut cur)
         let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated array") }
@@ -597,7 +600,9 @@ priv fn json_parse_object_entries(
     mut blobs: std.bytes.Bytes,
     mut entries: Vec<JsonNativeEntry>,
     mut str_buf: std.bytes.Bytes,
+    depth: u64,
 ) fails { Error } {
+    if depth >= JSON_NATIVE_MAX_DEPTH { fail json_err("nesting too deep") }
     json_expect(mut cur, 123u8)?
     json_skip_ws(mut cur)
     if json_peek(cur) is .Some(c) && c == 125u8 {
@@ -619,7 +624,7 @@ priv fn json_parse_object_entries(
             let old_len: u64 = path.len()
             if old_len > 0u64 { path.push_byte(46u8) }
             path.push_bytes(str_buf.view_of())
-            json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf)?
+            json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf, depth + 1u64)?
             path.truncate(old_len)
         } else if next == 110u8 {
             if !json_literal(mut cur, "null") { fail json_err("invalid null literal") }
@@ -632,7 +637,7 @@ priv fn json_parse_object_entries(
             paths.push_bytes(str_buf.view_of())
             let p_len: u64 = paths.len() - p_off
             let b_off: u64 = blobs.len()
-            json_parse_value_into(mut cur, mut blobs, mut str_buf)?
+            json_parse_value_into(mut cur, mut blobs, mut str_buf, depth + 1u64)?
             let b_len: u64 = blobs.len() - b_off
             entries.push(JsonNativeEntry { path_off: p_off, path_len: p_len, blob_off: b_off, blob_len: b_len })
         }
@@ -651,12 +656,13 @@ priv fn json_parse_object_entries(
 }
 
 @inline(always)
-priv fn json_parse_object_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+priv fn json_parse_object_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth >= JSON_NATIVE_MAX_DEPTH { fail json_err("nesting too deep") }
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
     let paths: std.bytes.Bytes = std.bytes.Bytes.new()
     let blobs: std.bytes.Bytes = std.bytes.Bytes.new()
     let entries: Vec<JsonNativeEntry> = Vec.new()
-    json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf)?
+    json_parse_object_entries(mut cur, mut path, mut paths, mut blobs, mut entries, mut str_buf, depth)?
     let pv: [u8] = paths.view_of()
     entries.sort_by(|a: JsonNativeEntry, b: JsonNativeEntry| -> std.Ordering { json_path_cmp(pv, a, b) })
     out.push_bytes([0x30u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
@@ -670,7 +676,7 @@ priv fn json_parse_object_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mu
 }
 
 @inline(always)
-priv fn json_parse_value_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes) fails { Error } {
+priv fn json_parse_value_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut str_buf: std.bytes.Bytes, depth: u64) fails { Error } {
     json_skip_ws(mut cur)
     let Option.Some(ch) = json_peek(cur) else { fail json_err("truncated value") }
     if ch == 34u8 {
@@ -680,9 +686,9 @@ priv fn json_parse_value_into(mut cur: JsonCursor, mut out: std.bytes.Bytes, mut
         put_varint(mut out, str_buf.len())
         out.push_bytes(str_buf.view_of())
     } else if ch == 123u8 {
-        json_parse_object_into(mut cur, mut out, mut str_buf)?
+        json_parse_object_into(mut cur, mut out, mut str_buf, depth)?
     } else if ch == 91u8 {
-        json_parse_array_into(mut cur, mut out, mut str_buf)?
+        json_parse_array_into(mut cur, mut out, mut str_buf, depth)?
     } else if ch == 116u8 {
         if !json_literal(mut cur, "true") { fail json_err("invalid true literal") }
         out.push_byte(0x2Du8)
@@ -716,7 +722,7 @@ priv fn json_parse_row_text(
     json_skip_ws(mut cur)
     let Option.Some(first) = json_peek(cur) else { fail json_err("empty input") }
     if first != 123u8 { fail json_err("JSON column value must be an object") }
-    json_parse_object_entries(mut cur, mut path, mut row_paths, mut row_blobs, mut entries, mut str_buf)?
+    json_parse_object_entries(mut cur, mut path, mut row_paths, mut row_blobs, mut entries, mut str_buf, 0u64)?
     json_skip_ws(mut cur)
     if cur.pos != text_len { fail json_err("trailing characters after JSON object") }
 }
@@ -737,7 +743,6 @@ priv struct JsonDynState {
     priv offs: std.bytes.Bytes,
     priv nulls: std.bytes.Bytes,
     priv vals: std.bytes.Bytes,
-    priv present: u64,
     priv present_elems: u64,
 }
 
@@ -834,7 +839,6 @@ priv fn json_append_array_column(
     }
     let at: u64 = 3u64
     let count: u64 = json_read_varint(blob, mut at)?
-    st.present += 1u64
     st.present_elems += count
     st.offs.push_u64_le(st.present_elems)
     for _ in 0u64..count {
@@ -955,7 +959,6 @@ pub fn try_encode_json_native_column(mut out: std.bytes.Bytes, vals: [Value]) ->
             offs: std.bytes.Bytes.new(),
             nulls: std.bytes.Bytes.new(),
             vals: std.bytes.Bytes.new(),
-            present: 0u64,
             present_elems: 0u64,
         })
     }

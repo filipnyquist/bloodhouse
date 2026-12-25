@@ -38,8 +38,13 @@ priv fn read_block(mut c: Conn) -> Block needs { std.sys.Net, std.sys.Poll, std.
         }
         let data: Vec<Value> = Vec.new<Value>()
         if n_rows > 0u64 {
-            let spec: TypeSpec = parse_type_name(type_name)?
-            data = decode_column(mut c, spec, n_rows)?
+            if nj_spec_contains_json_dynamic(type_name) {
+                let state: NativeColState = read_native_col_state(mut c, type_name)?
+                data = read_native_col_data(mut c, state, n_rows)?
+            } else {
+                let spec: TypeSpec = parse_type_name(type_name)?
+                data = decode_column(mut c, spec, n_rows)?
+            }
         }
         cols.push(Column { name, type_name, data })
     }
@@ -403,7 +408,7 @@ priv fn decode_lc_keys(mut c: Conn, key_type: u64, n: u64) -> Vec<u64> needs { s
 
 // ── Writing ─────────────────────────────────────────────────────────────────
 
-priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block) fails { Error } {
+priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block, json_native: bool) fails { Error } {
     if rev >= REV_BLOCK_INFO {
         put_varint(mut out, 1u64)
         put_u8(mut out, 0u8)
@@ -423,7 +428,7 @@ priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block) fails { Error
         if n_rows > 0u64 {
             let spec: TypeSpec = parse_type_name(col.type_name)?
             let data_slice: [Value] = col.data.view_of()
-            if spec is .Json && col.type_name == "JSON" && try_encode_json_native_column(mut out, data_slice)? {
+            if json_native && spec is .Json && col.type_name == "JSON" && try_encode_json_native_column(mut out, data_slice)? {
                 ()
             } else {
                 encode_column(mut out, spec, data_slice)?

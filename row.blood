@@ -21,6 +21,7 @@ pub struct RowAttrs {
         std.Vec,
         clickhouse.internal.value_into,
         clickhouse.internal.json_into,
+        clickhouse.internal.json_into_option,
         clickhouse.internal.row_check_columns,
         clickhouse.internal.row_common_len,
         clickhouse.internal.row_pop_at,
@@ -52,6 +53,32 @@ pub fn clickhouse.internal.json_into<T: std.Json>(move v: Value) -> T fails { Er
     match parsed {
         .Ok(x) => x,
         .Err(bad) => fail Error.TypeMismatch("invalid JSON: ${std.json.Bad.format(bad)}"),
+    }
+}
+
+/// Decodes one owned JSON cell into `Option<T>`: `Null` becomes `None`, otherwise `Some(T)`.
+@inline
+pub fn clickhouse.internal.json_into_option<T: std.Json>(move v: Value) -> Option<T> fails { Error } {
+    match move v {
+        .Null => Option.None,
+        other => Option.Some { value: json_into<T>(move other)? },
+    }
+}
+
+/// Returns the inner type when `ty` is `std.Option<T>`.
+priv fn row_option_inner(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    if ty.id >= s.types.len() { return .None }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let path = if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+            if path == "std.Option" {
+                if args.len() == 1u64 { return .Some(args[0u64]) }
+                if info.type_args.len() == 1u64 { return .Some(info.type_args[0u64]) }
+            }
+            .None
+        },
+        _ => .None,
     }
 }
 
@@ -154,6 +181,7 @@ priv fn build_row_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
     let into_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.value_into")?
     let json_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.json_into")?
+    let json_opt_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.json_into_option")?
     let check_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_check_columns")?
     let common_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_common_len")?
     let pop_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_pop_at")?
@@ -177,8 +205,16 @@ priv fn build_row_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         let col_lit: std.meta.Expr = std.meta.u64_lit(mut b, i)
         let pop_call: std.meta.Expr = quote { $pop_fn(mut $cols_local, $col_lit) }
         let decoded: std.meta.Expr = if is_json {
-            let call: std.meta.Expr = quote { $json_fn::<$(f.ty)>(move $pop_call) }
-            quote { $call? }
+            match row_option_inner(s, f.ty) {
+                .Some(inner_ty) => {
+                    let call: std.meta.Expr = quote { $json_opt_fn::<$(inner_ty)>(move $pop_call) }
+                    quote { $call? }
+                },
+                .None => {
+                    let call: std.meta.Expr = quote { $json_fn::<$(f.ty)>(move $pop_call) }
+                    quote { $call? }
+                },
+            }
         } else {
             let call: std.meta.Expr = quote { $into_fn::<$(f.ty)>(move $pop_call) }
             quote { $call? }

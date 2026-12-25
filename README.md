@@ -51,7 +51,8 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
   JSON text in `Value.Str(...)`, or `Value.Null`; `Value.from_json`/`into_json` convert to and
   from `std.Json` types. Bare `JSON` inserts parse each row once on the client into typed
   per-path dynamic columns and send native V2 blocks (falling back to JSON-text blocks for
-  mixed or unsupported shapes).
+  mixed or unsupported shapes), and `SELECT` decodes native JSON blocks client-side instead of
+  asking ClickHouse to render every value to text.
 - A bounded, thread-safe connection pool (`Pool`, `PoolConfig`, `Lease`) over `pkg/pool` with
   LIFO reuse, warmup, acquire timeouts, checkout ping probing, idle/lifetime expiry, and TLS
   trust-store support.
@@ -67,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.1 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.2 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -80,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.1" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.2" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -223,8 +224,10 @@ let res = conn.query_params(
 
 `Conn.query_params_with_settings(sql, settings, params)` combines both. Supported parameter
 values: `Null`, `UInt`, `Int`, `Float`, `Bool`, `Str`, `Bytes`, `Json`, `Date`, `DateTime`,
-`DateTime64` (raw ticks), `Uuid`, `Array`, `Tuple`. `DateTime` parameters format as UTC
-`YYYY-MM-DD HH:MM:SS`.
+`DateTime64` (raw ticks), `Uuid`, `Json`, `Array`, `Tuple`. `DateTime` parameters format as UTC
+`YYYY-MM-DD HH:MM:SS`. `Json` and `Array(JSON)` parameters are supported; ClickHouse 26.12
+rejects a `NULL` value for a `Nullable(JSON)` parameter itself (`\N`/`NULL` fail in its JSON
+parameter parser).
 
 ### Statements
 
@@ -342,8 +345,10 @@ Fields decode through `FromValue` (`u8`–`u64`, `i8`–`i64`, `f32`/`f64`, `boo
 columns are ignored; missing or duplicate requested columns and length mismatches fail with
 `Error.TypeMismatch`. `@clickhouse.Row(column: "...")` maps a field to a different column name,
 and `@clickhouse.Row(json: true)` decodes JSON text through `std.json.decode` into any type that
-implements `std.Json`. `Block.rows_typed<T>()` and `QueryResult.rows_typed<T>()` are the
-underlying helpers; `Conn.query_rows_params` and pooled `Pool.query_rows*` are also available.
+implements `std.Json`. A `@clickhouse.Row(json: true)` field of type `Option<T>` maps a `Nullable(JSON)`
+`NULL` to `Option.None` and a JSON object to `Option.Some`. `Block.rows_typed<T>()` and
+`QueryResult.rows_typed<T>()` are the underlying helpers; `Conn.query_rows_params` and pooled
+`Pool.query_rows*` are also available.
 
 ### JSON columns
 
@@ -368,8 +373,14 @@ let profile: Profile = raw[0u64].clone().into_json<Profile>()?
   any `std.Json` type with `value.into_json<T>()`.
 - Build insert values from any `std.Json` type with `Value.from_json(x)`. `Value.Str` JSON text
   and `Value.Null` (`{}`) are also accepted for `JSON` columns.
-- `@clickhouse.Row(json: true)` fields decode a JSON column directly into a `std.Json` struct;
-  plain `str` fields receive the raw JSON text.
+- `@clickhouse.Row(json: true)` fields decode a JSON column directly into a `std.Json` struct
+  (or `Option<T>` for `Nullable(JSON)`); plain `str` fields receive the raw JSON text.
+- `SELECT` reads native JSON blocks (Object V1/V2, typed and dynamic paths, shared data and
+  nested containers) and rebuilds compact JSON text client-side; `output_format_native_write_json_as_string=1`
+  is still understood if a caller sets it explicitly.
+- The client JSON parser caps nesting at 128 levels and rejects malformed JSON text with
+  `Error.TypeMismatch` before sending; mixed/nested insert shapes transparently use JSON-text
+  blocks.
 
 ## Values and supported types
 
@@ -528,28 +539,23 @@ a `(id UInt64, payload JSON)` Memory table, 200,000 rows of a 113-byte nested pa
 
 | Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
 |---|---|---|
-| `INSERT` | **93 ms** (~2.15M rows/s, ~233 MiB/s payload) | 21 ms (~9.5M rows/s) |
-| `SELECT` buffered (`ORDER BY id`) | **107 ms** (~1.87M rows/s, ~203 MiB/s payload) | 11 ms (~18M rows/s) |
-| `SELECT` streaming (`query_each_block`) | **112 ms** (~1.78M rows/s) | — |
+| `INSERT` | **90 ms** (~2.2M rows/s, ~240 MiB/s payload) | 21 ms (~9.5M rows/s) |
+| `SELECT` buffered (`ORDER BY id`) | **89 ms** (~2.2M rows/s, ~240 MiB/s payload) | 11 ms (~18M rows/s) |
 
 `INSERT` uses the native typed-path encoder: the client parses each row once, groups values into
 per-path typed dynamic columns (`String`, `Int64`, `UInt64`, `Float64`, `Bool`,
 `Array(Nullable(T))`) and writes an `ObjectSerializationVersion::V2` block, eliminating
 ClickHouse's per-row JSON text deserializer. That cuts JSON insert time from ~182 ms with the
-JSON-text wire fallback to 93 ms (~2x); blocks containing mixed types, nested arrays/objects, or
+JSON-text wire fallback to ~90 ms (~2x); blocks containing mixed types, nested arrays/objects, or
 other unsupported shapes transparently fall back to JSON-text blocks. Debug builds (`blood test`
-without `--release`) spend substantially more CPU in the client parser (~4x slower inserts).
+without `--release`) spend substantially more CPU in the client parser; set
+`Config.json_native = false` (or `cfg.json_native = false`) to use JSON-text blocks instead
+when client parser CPU matters more than server parsing.
 
-`SELECT` remains bounded by ClickHouse's single-threaded JSON-to-text serialization
-(`SELECT toString(payload)` costs the same ~120 ms); the connector moves one `Value.Json(str)`
-per row with no DOM parse. Client-side row decoding on top of the JSON `SELECT` (release):
-
-- `@derive(clickhouse.Row)` with a raw `str` field: 113 ms (~1.77M rows/s).
-- `@clickhouse.Row(json: true)` typed `std.json` decode: 141 ms (~1.42M rows/s, ~0.15 µs/row).
-- `std.json.Value` DOM field: 197 ms (~1.02M rows/s, ~0.45 µs/row).
-
-Compression with 113-byte payloads adds little (LZ4: 103 ms insert / 119 ms select; ZSTD:
-100 ms insert / 121 ms select); use LZ4/ZSTD for larger JSON documents or real networks.
+`SELECT` reads native binary JSON blocks and rebuilds JSON text on the client (a block-level
+path tree and zero-copy value emitter), avoiding ClickHouse's single-threaded JSON-to-text
+serialization: ~89 ms versus ~107 ms with the earlier text-read path (~17% faster) and ~120 ms
+for the server's own `toString(payload)` path.
 
 ### Pool and streaming
 

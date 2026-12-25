@@ -1012,6 +1012,13 @@ priv struct ChJsonDomRow {
     priv payload: std.json.Value,
 }
 
+@derive(clickhouse.Row)
+priv struct ChJsonOptRow {
+    priv id: u64,
+    @clickhouse.Row(json: true)
+    priv payload: Option<ChJsonXY>,
+}
+
 test "clickhouse.Row derives column mapping and decodes blocks in order" {
     let ids: Vec<Value> = [Value.UInt(1u64), Value.UInt(2u64)]
     let labels: Vec<Value> = [Value.Str("alpha"), Value.Str("beta")]
@@ -1370,5 +1377,89 @@ test "live JSON native insert covers UInt64 discriminators, missing paths and fa
         assert got2[2u64][1u64] is Value.Json(_)
         assert got2[3u64][1u64] is Value.Json(_)
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_native")?
+    }
+}
+
+test "clickhouse.Row decodes nullable JSON into Option" {
+    let ids: Vec<Value> = [Value.UInt(1u64), Value.UInt(2u64)]
+    let payloads: Vec<Value> = [Value.Json("{\"x\":3,\"y\":\"ok\"}"), Value.Null]
+    let cols: Vec<Column> = [
+        Column { name: "id", type_name: "UInt64", data: move ids },
+        Column { name: "payload", type_name: "Nullable(JSON)", data: move payloads },
+    ]
+    let rows: Vec<ChJsonOptRow> = Block { columns: cols }.rows_typed<ChJsonOptRow>()?
+    assert rows.len() == 2u64
+    match rows[0u64].payload {
+        .Some(p) => assert p.x == 3u64 && p.y == "ok",
+        .None => assert false,
+    }
+    assert rows[1u64].payload is Option.None
+}
+
+priv fn json_native_rejects(text: str) -> bool {
+    let vals: Vec<Value> = [Value.Json(text.clone())]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<bool, Error> = try { .Ok(try_encode_json_native_column(mut out, vals.view_of())?) } catch { e => .Err(e) }
+    match res {
+        .Err(Error.TypeMismatch(_)) => true,
+        _ => false,
+    }
+}
+
+test "native JSON parser validates malformed, nested and escaped input" {
+    let valid: Vec<str> = [
+        "{}",
+        "{\"a\":[]}",
+        "{\"a\":[1,null,2],\"b\":{\"c\":true},\"s\":\"\\uD83D\\uDE00\"}",
+        "{\"n\":null,\"x\":1.5}",
+    ]
+    for i in 0u64..valid.len() {
+        let vals: Vec<Value> = [Value.Json(valid[i].clone())]
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert try_encode_json_native_column(mut out, vals.view_of())?
+    }
+    // Mixed arrays, nested arrays and arrays of objects are valid JSON but use the text fallback.
+    let fallback: Vec<str> = [
+        "{\"a\":[1,\"x\"]}",
+        "{\"a\":[[1,2]]}",
+        "{\"a\":[{\"x\":1}]}",
+        "{\"a\":123456789012345678901234}",
+    ]
+    for i in 0u64..fallback.len() {
+        let vals: Vec<Value> = [Value.Json(fallback[i].clone())]
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert !try_encode_json_native_column(mut out, vals.view_of())?
+    }
+    assert json_native_rejects("{\"a\":01}")
+    assert json_native_rejects("{\"a\":\"\\x\"}")
+    assert json_native_rejects("{\"a\":\"\\uD83D\"}")
+    assert json_native_rejects("{\"a\":1} trailing")
+    assert json_native_rejects("[1,2]")
+    let deep: str = "1"
+    for _ in 0u64..140u64 { deep = "{\"a\":".concat(deep).concat("}") }
+    assert json_native_rejects(deep)
+}
+
+test "live JSON with json_native=false uses text blocks" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let cfg: Config = Config.from_url(url)?
+        cfg.json_native = false
+        let conn: Conn = connect(cfg)?
+        defer conn.close()
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_text")?
+        let _ = conn.execute("CREATE TABLE blood_ch_json_text (id UInt64, j JSON, n Nullable(JSON)) ENGINE = Memory")?
+        let _ = conn.insert_rows("INSERT INTO blood_ch_json_text (id, j, n) VALUES", [
+            [Value.UInt(1u64), Value.Json("{\"a\":1,\"b\":[1,2]}"), Value.Json("{\"k\":true}")],
+            [Value.UInt(2u64), Value.Json("{\"a\":2}"), Value.Null],
+        ])?
+        let res: QueryResult = conn.query("SELECT id, j, n FROM blood_ch_json_text ORDER BY id")?
+        let got: Vec<Vec<Value>> = res.rows()
+        assert got.len() == 2u64
+        assert got[0u64][1u64] is Value.Json(_)
+        assert got[0u64][2u64] is Value.Json(_)
+        assert got[1u64][2u64] is Value.Null
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_text")?
     }
 }

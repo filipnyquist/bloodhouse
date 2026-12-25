@@ -890,94 +890,85 @@ priv fn json_find_desc(descs: Vec<JsonDynDesc>, path: [u8]) -> Option<u64> {
 }
 
 /// Builds a native V2 block for a bare `JSON` column with per-path typed dynamic columns.
-/// Returns `false` (leaving `out` untouched) when a block contains mixed types or a nested
-/// shape that the typed fast path does not cover; the caller then uses JSON-text encoding.
+/// The first row fixes the schema; later rows with new paths or different value shapes fall
+/// back to JSON-text encoding by returning `false` (leaving `out` untouched).
 pub fn try_encode_json_native_column(mut out: std.bytes.Bytes, vals: [Value]) -> bool fails { Error } {
     let n: u64 = vals.len()
     let path: std.bytes.Bytes = std.bytes.Bytes.new()
-    let all_paths: std.bytes.Bytes = std.bytes.Bytes.new()
-    let all_blobs: std.bytes.Bytes = std.bytes.Bytes.new()
+    let row_paths: std.bytes.Bytes = std.bytes.Bytes.new()
+    let row_blobs: std.bytes.Bytes = std.bytes.Bytes.new()
     let str_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let all_entries: Vec<JsonNativeEntry> = Vec.new()
-    let row_starts: Vec<u64> = Vec.with_capacity<u64>(n + 1u64)
+    let entries: Vec<JsonNativeEntry> = Vec.new()
     let descs: Vec<JsonDynDesc> = Vec.new()
+    let states: Vec<JsonDynState> = Vec.new()
 
-    // Pass 1: parse each row once, storing its path/value blobs, and discover the typed shape of
-    // every dynamic path.
     for i in 0u64..n {
-        let entry_start: u64 = all_entries.len()
+        entries.clear()
         path.clear()
+        row_paths.clear()
+        row_blobs.clear()
         match vals[i] {
             .Json(s) => {
                 let bs: [u8] = s
-                json_parse_row_text(bs, mut path, mut all_paths, mut all_blobs, mut all_entries, mut str_buf)?
+                json_parse_row_text(bs, mut path, mut row_paths, mut row_blobs, mut entries, mut str_buf)?
             },
             .Str(s) => {
                 let bs: [u8] = s
-                json_parse_row_text(bs, mut path, mut all_paths, mut all_blobs, mut all_entries, mut str_buf)?
+                json_parse_row_text(bs, mut path, mut row_paths, mut row_blobs, mut entries, mut str_buf)?
             },
             .Null => (),
             _ => return false,
         }
-        row_starts.push(entry_start)
-        let rp: [u8] = all_paths.view_of()
-        let rb: [u8] = all_blobs.view_of()
-        for j in entry_start..all_entries.len() {
-            let e: JsonNativeEntry = all_entries[j]
-            let pslice: [u8] = rp[e.path_off..e.path_off + e.path_len]
-            let bslice: [u8] = rb[e.blob_off..e.blob_off + e.blob_len]
-            let Option.Some(info) = json_blob_desc(bslice) else { return false }
-            match json_find_desc(descs, pslice) {
-                .Some(di) => {
-                    if descs[di].kind != info.kind || descs[di].elem_tag != info.elem_tag { return false }
-                }
-                .None => {
-                    let pname: str = try { std.bytes.to_str(pslice)? } catch { std.Malformed { .. } => return false }
-                    let d: JsonDynDesc = JsonDynDesc {
-                        name: move pname,
-                        kind: info.kind,
-                        elem_tag: info.elem_tag,
-                        type_name: info.type_name,
-                        disc: info.disc,
-                    }
-                    descs.push(move d)
+        let rp: [u8] = row_paths.view_of()
+        let rb: [u8] = row_blobs.view_of()
+        if i == 0u64 {
+            for j in 0u64..entries.len() {
+                let e: JsonNativeEntry = entries[j]
+                let pslice: [u8] = rp[e.path_off..e.path_off + e.path_len]
+                let bslice: [u8] = rb[e.blob_off..e.blob_off + e.blob_len]
+                let Option.Some(info) = json_blob_desc(bslice) else { return false }
+                match json_find_desc(descs, pslice) {
+                    .Some(di) => {
+                        if descs[di].kind != info.kind || descs[di].elem_tag != info.elem_tag { return false }
+                    },
+                    .None => {
+                        let pname: str = try { std.bytes.to_str(pslice)? } catch { std.Malformed { .. } => return false }
+                        descs.push(JsonDynDesc {
+                            name: move pname,
+                            kind: info.kind,
+                            elem_tag: info.elem_tag,
+                            type_name: info.type_name,
+                            disc: info.disc,
+                        })
+                    },
                 }
             }
+            descs.sort_by(|a: JsonDynDesc, b: JsonDynDesc| -> std.Ordering { std.text.cmp(a.name, b.name) })
+            for _ in 0u64..descs.len() {
+                let disc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+                for _ in 0u64..n { disc.push_byte(255u8) }
+                states.push(JsonDynState {
+                    disc: move disc,
+                    col: std.bytes.Bytes.new(),
+                    offs: std.bytes.Bytes.new(),
+                    nulls: std.bytes.Bytes.new(),
+                    vals: std.bytes.Bytes.new(),
+                    present_elems: 0u64,
+                })
+            }
         }
-    }
-    row_starts.push(all_entries.len())
-    descs.sort_by(|a: JsonDynDesc, b: JsonDynDesc| -> std.Ordering { std.text.cmp(a.name, b.name) })
-
-    // Allocate per-path column buffers.
-    let states: Vec<JsonDynState> = Vec.with_capacity<JsonDynState>(descs.len())
-    for _ in 0u64..descs.len() {
-        let disc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-        for _ in 0u64..n { disc.push_byte(255u8) }
-        states.push(JsonDynState {
-            disc: move disc,
-            col: std.bytes.Bytes.new(),
-            offs: std.bytes.Bytes.new(),
-            nulls: std.bytes.Bytes.new(),
-            vals: std.bytes.Bytes.new(),
-            present_elems: 0u64,
-        })
-    }
-
-    // Pass 2: route stored entries into the typed path columns.
-    let rp: [u8] = all_paths.view_of()
-    let rb: [u8] = all_blobs.view_of()
-    for i in 0u64..n {
-        for j in row_starts[i]..row_starts[i + 1u64] {
-            let e: JsonNativeEntry = all_entries[j]
+        for j in 0u64..entries.len() {
+            let e: JsonNativeEntry = entries[j]
             let pslice: [u8] = rp[e.path_off..e.path_off + e.path_len]
             let bslice: [u8] = rb[e.blob_off..e.blob_off + e.blob_len]
             let Option.Some(di) = json_find_desc(descs, pslice) else { return false }
+            let Option.Some(info) = json_blob_desc(bslice) else { return false }
+            let d: JsonDynDesc = descs[di]
+            if d.kind != info.kind || d.elem_tag != info.elem_tag { return false }
             let dv: [u8] = states[di].disc.view_of()
             if dv[i] != 255u8 { return false }
-            let d: JsonDynDesc = descs[di]
             states[di].disc.set(i, d.disc)
             if d.kind == 0u8 {
-                if bslice.len == 0u64 || bslice[0u64] != d.elem_tag { return false }
                 states[di].col.push_bytes(bslice[1u64..bslice.len])
             } else {
                 json_append_array_column(mut states[di], bslice, d.elem_tag)?
@@ -985,7 +976,6 @@ pub fn try_encode_json_native_column(mut out: std.bytes.Bytes, vals: [Value]) ->
         }
     }
 
-    // Emit Object V2 structure: sorted paths, each with one typed Dynamic variant.
     put_u64_le(mut out, 2u64)
     put_varint(mut out, descs.len())
     for d in descs { put_str(mut out, d.name) }
@@ -995,17 +985,15 @@ pub fn try_encode_json_native_column(mut out: std.bytes.Bytes, vals: [Value]) ->
         put_str(mut out, d.type_name)
         put_u64_le(mut out, 0u64)
     }
-    // Dynamic column data, then empty shared-data offsets.
     for pi in 0u64..descs.len() {
         let d: JsonDynDesc = descs[pi]
-        let st: JsonDynState = states[pi]
-        out.push_bytes(st.disc.view_of())
+        out.push_bytes(states[pi].disc.view_of())
         if d.kind == 0u8 {
-            out.push_bytes(st.col.view_of())
+            out.push_bytes(states[pi].col.view_of())
         } else {
-            out.push_bytes(st.offs.view_of())
-            out.push_bytes(st.nulls.view_of())
-            out.push_bytes(st.vals.view_of())
+            out.push_bytes(states[pi].offs.view_of())
+            out.push_bytes(states[pi].nulls.view_of())
+            out.push_bytes(states[pi].vals.view_of())
         }
     }
     for _ in 0u64..n { out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) }

@@ -102,12 +102,35 @@ pub linear struct Conn {
     priv dec_pos: u64,
     priv skip_blocks: bool,
     priv closed: bool,
+    priv json_native_reads: u64,
+    priv json_text_reads: u64,
+    priv json_native_writes: u64,
+    priv json_text_writes: u64,
     pub server: ServerInfo,
     pub revision: u64,
 }
 
 /// True once the connection hit an unrecoverable I/O, protocol, or server failure.
 pub fn Conn.is_closed(c: Conn) -> bool { c.closed }
+
+/// Per-connection counters for JSON native/text read and write paths.
+@derive(Copy, Eq, Show)
+pub struct ConnStats {
+    pub json_native_reads: u64 = 0u64,
+    pub json_text_reads: u64 = 0u64,
+    pub json_native_writes: u64 = 0u64,
+    pub json_text_writes: u64 = 0u64,
+}
+
+/// Snapshot of this connection's JSON codec counters.
+pub fn Conn.stats(c: Conn) -> ConnStats {
+    ConnStats {
+        json_native_reads: c.json_native_reads,
+        json_text_reads: c.json_text_reads,
+        json_native_writes: c.json_native_writes,
+        json_text_writes: c.json_text_writes,
+    }
+}
 
 /// The effective negotiated protocol revision.
 pub fn Conn.revision_of(c: Conn) -> u64 { c.revision }
@@ -317,11 +340,13 @@ priv fn read_compressed_skip(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std
 priv fn write_data_block(mut c: Conn, block: Block) fails { Error } {
     put_varint(mut c.tx, CLIENT_DATA)
     if c.revision >= REV_TEMPORARY_TABLES { put_str(mut c.tx, "") }
-    if comp_on(c) {
+    let counts: (u64, u64) = if comp_on(c) {
         encode_compressed_block(mut c.tx, c.revision, block, c.compression, c.json_native)?
     } else {
         encode_block(mut c.tx, c.revision, block, c.json_native)?
     }
+    c.json_native_writes += counts.0
+    c.json_text_writes += counts.1
 }
 
 priv fn read_u8(mut c: Conn) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
@@ -860,6 +885,10 @@ priv fn finish_connect(config: Config, move transport: Transport) -> Conn needs 
         dec_pos: 0u64,
         skip_blocks: false,
         closed: false,
+        json_native_reads: 0u64,
+        json_text_reads: 0u64,
+        json_native_writes: 0u64,
+        json_text_writes: 0u64,
         server: ServerInfo {},
         revision: CLIENT_REVISION,
     }
@@ -1133,6 +1162,100 @@ pub fn Conn.query_each_block_params_with_settings(
     on_block: |Block| -> bool,
 ) -> QuerySummary needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     stream_query_internal(mut c, sql, settings, params, on_block)?
+}
+
+priv fn stream_query_row_internal<T: Row>(
+    mut c: Conn,
+    sql: str,
+    settings: [Setting],
+    params: [QueryParam],
+    on_row: |move T| -> bool,
+) -> QuerySummary needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.closed { fail Error.Closed }
+    send_query_packet(mut c, sql, settings, params)?
+    let columns: Vec<ColumnInfo> = []
+    let blocks: u64 = 0u64
+    let rows: u64 = 0u64
+    let progress: Progress = Progress {}
+    let profile: ProfileInfo = ProfileInfo {}
+    let stopped_early: bool = false
+    let decode_err: Option<Error> = .None
+    while true {
+        let pkt: Packet = try { read_packet(mut c)? } catch {
+            err => {
+                c.skip_blocks = false
+                c.closed = true
+                fail err
+            }
+        }
+        match pkt {
+            .Data(block) => {
+                if block.columns.len() > 0u64 {
+                    if columns.len() == 0u64 {
+                        for i in 0u64..block.columns.len() {
+                            columns.push(ColumnInfo { name: block.columns[i].name.clone(), type_name: block.columns[i].type_name.clone() })
+                        }
+                    }
+                    if block.rows_len() > 0u64 && !stopped_early {
+                        blocks += 1u64
+                        rows += block.rows_len()
+                        let decoded: Result<Vec<T>, Error> = try { .Ok(block.rows_typed<T>()?) } catch { e => .Err(e) }
+                        match move decoded {
+                            .Err(e) => {
+                                decode_err = .Some(move e)
+                                stopped_early = true
+                                c.skip_blocks = true
+                                put_varint(mut c.tx, CLIENT_CANCEL)
+                                conn_flush(mut c)?
+                            },
+                            .Ok(decoded_rows) => {
+                                for row in move decoded_rows {
+                                    if !on_row(move row) {
+                                        stopped_early = true
+                                        break
+                                    }
+                                }
+                                if stopped_early {
+                                    c.skip_blocks = true
+                                    put_varint(mut c.tx, CLIENT_CANCEL)
+                                    conn_flush(mut c)?
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            .Progress(d) => progress_add(mut progress, d),
+            .ProfileInfo(info) => profile = info,
+            .Exception(err) => {
+                c.skip_blocks = false
+                c.closed = true
+                fail Error.Server(err)
+            }
+            .EndOfStream => break,
+            .Pong => (),
+            .Log(_) | .ProfileEvents(_) | .Totals(_) | .Extremes(_) | .Ignored => (),
+        }
+    }
+    c.skip_blocks = false
+    if decode_err is .Some(e) { fail e }
+    QuerySummary { columns, blocks, rows, progress, profile, stopped_early }
+}
+
+/// Streams `sql` block by block, decoding each row into `T` and invoking `on_row` immediately.
+/// Memory stays bounded by one server block. Returning `false` from `on_row` cancels and drains
+/// the query, leaving the connection usable.
+pub fn Conn.query_each_row<T: Row>(mut c: Conn, sql: str, on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_row_internal<T>(mut c, sql, [], [], on_row)?
+}
+
+/// Streams `sql` with server-side parameters, decoding each row into `T` and invoking `on_row`.
+pub fn Conn.query_each_row_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_row_internal<T>(mut c, sql, [], params, on_row)?
 }
 
 /// Runs a statement and discards any returned rows (DDL, `INSERT ... SELECT`, etc.).

@@ -1155,6 +1155,19 @@ test "live clickhouse.Row queries with connection and pool" {
         assert stop_summary.stopped_early && stopped_rows == 3u64
         assert conn.query("SELECT 1")?.rows()[0u64][0u64] == Value.UInt(1u64)
 
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_row_typed")?
+        let _ = conn.execute("CREATE TABLE blood_ch_row_typed (id UInt64, label String, score Nullable(Float64), tags Array(UInt64)) ENGINE = Memory")?
+        let recs: Vec<ChRow> = [
+            ChRow { id: 1u64, name: "one", score: Option.Some { value: 1.5f64 }, tags: [1u64, 2u64] },
+            ChRow { id: 2u64, name: "two", score: Option.None, tags: [] },
+        ]
+        let ins_typed: u64 = conn.insert_rows_typed<ChRow>("INSERT INTO blood_ch_row_typed (id, label, score, tags) VALUES", move recs)?
+        assert ins_typed == 2u64
+        let back: Vec<ChRow> = conn.query_rows<ChRow>("SELECT id, label, score, tags FROM blood_ch_row_typed ORDER BY id")?
+        assert back.len() == 2u64 && back[0u64].name == "one" && back[0u64].tags[1u64] == 2u64
+        assert back[1u64].score is Option.None
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_row_typed")?
+
         let pool: Pool = Pool.open_url(url)?
         defer pool.close()
         let pooled: Vec<ChRow> = pool.query_rows<ChRow>(
@@ -1336,6 +1349,8 @@ test "live JSON columns, nested containers, typed paths, Row fields and params" 
             _ => assert false,
         }
 
+        let st_native: ConnStats = conn.stats()
+        assert st_native.json_native_reads > 0u64 && st_native.json_native_writes > 0u64
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json")?
     }
 }
@@ -1490,6 +1505,8 @@ test "live JSON with json_native=false uses text blocks" {
             .None => assert false,
         }
         assert opt_rows[1u64].payload is Option.None
+        let st: ConnStats = conn.stats()
+        assert st.json_text_reads > 0u64 && st.json_text_writes > 0u64
         let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_json_text")?
     }
 }
@@ -1587,7 +1604,7 @@ test "native JSON shared variant decoder covers scalar, enum, decimal, uuid and 
     nd.push_bytes([0x23u8, 0x13u8, 3u8, 0u8])
     let ticks: i64 = 1_700_000_000_123i64
     put_i64(mut nd, ticks)
-    assert nj_decode_shared_blob(nd.view_of())? == Value.DateTime64(ticks)
+    assert nj_decode_shared_blob(nd.view_of())? == Value.Str("2023-11-14 22:13:20.123")
 
     let af: std.bytes.Bytes = std.bytes.Bytes.new()
     af.push_bytes([0x1Eu8, 0x16u8, 2u8, 2u8, 97u8, 98u8, 99u8, 100u8])

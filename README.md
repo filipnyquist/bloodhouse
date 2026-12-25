@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.4 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.5 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.4" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.5" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -351,6 +351,9 @@ implements `std.Json`. A `@clickhouse.Row(json: true)` field of type `Option<T>`
 `Pool.query_rows*` are also available. For bounded-memory streaming use
 `Conn.query_each_row<T>(sql, on_row)` / `Pool.query_each_row<T>(...)` (and `*_params`), which
 decode each block’s rows and hand each row to `on_row` without retaining the whole result.
+`ToValue` and `insert_rows_typed<T: Row>` / `Pool.insert_rows_typed<T>(...)` encode derived-row
+records back into insert blocks (JSON-attributed fields use `std.Json` encoding).
+`Conn.stats()` returns `ConnStats` counters for native/text JSON reads and writes.
 
 ### JSON columns
 

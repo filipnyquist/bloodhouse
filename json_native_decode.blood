@@ -147,6 +147,7 @@ priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState nee
         if nj_wrap(s, "JSON(") is .Some(inner) { typed_names = nj_json_typed_paths(inner) }
         let version: u64 = read_u64(mut c)?
         if version == OBJ_STRING {
+            c.json_text_reads += 1u64
             return .Json(JsonReadState {
                 string_mode: true,
                 typed: [],
@@ -160,6 +161,7 @@ priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState nee
         } else if version != OBJ_V2 {
             fail Error.Unsupported("unsupported JSON native serialization version ${version}")
         }
+        c.json_native_reads += 1u64
         let npaths: u64 = read_varint(mut c)?
         let dyn_paths: Vec<str> = Vec.with_capacity<str>(npaths)
         for _ in 0u64..npaths { dyn_paths.push(read_str(mut c)?) }
@@ -698,10 +700,11 @@ priv fn nj_read_stype_value(data: [u8], at0: u64, ty: NjSType) -> (Value, u64) f
             let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 4u64])
             (Value.DateTime(std.bytes.load_u32_le(tmp.view_of(), 0u64).to_i64()), at0 + 4u64)
         },
-        .DateTime64 { scale: _ } => {
+        .DateTime64 { scale } => {
             if at0 + 8u64 > data.len { fail Error.Protocol("truncated datetime64") }
             let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 8u64])
-            (Value.DateTime64(std.bytes.load_u64_le(tmp.view_of(), 0u64).to_i64()), at0 + 8u64)
+            let ticks: i64 = std.bytes.load_u64_le(tmp.view_of(), 0u64).to_i64()
+            (Value.Str(nj_format_dt64(ticks, scale.to_u8())?), at0 + 8u64)
         },
         .Uuid => {
             if at0 + 16u64 > data.len { fail Error.Protocol("truncated uuid") }
@@ -843,7 +846,14 @@ priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
     out.push_byte(34u8)
     let bytes: [u8] = s
     let hex: str = "0123456789abcdef"
-    for i in 0u64..bytes.len {
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let stop: u64 = std.json.find_escape(bytes, i)
+        if stop > i {
+            out.push_bytes(bytes[i..stop])
+            i = stop
+            if i >= bytes.len { break }
+        }
         let b: u8 = bytes[i]
         if b == 34u8 { out.push_bytes([92u8, 34u8]) }
         else if b == 92u8 { out.push_bytes([92u8, 92u8]) }
@@ -857,6 +867,7 @@ priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
         } else {
             out.push_byte(b)
         }
+        i += 1u64
     }
     out.push_byte(34u8)
 }
@@ -919,6 +930,20 @@ priv fn nj_format_typed(move v: Value, spec: TypeSpec) -> Value fails { Error } 
     }
 }
 
+priv fn nj_emit_map_key(mut out: std.bytes.Bytes, k: Value) fails { Error } {
+    match k {
+        .Str(s) => nj_escape_string(mut out, s)?,
+        .Json(s) => nj_escape_string(mut out, s)?,
+        .UInt(x) => nj_escape_string(mut out, std.text.show<u64>(x))?,
+        .Int(x) => nj_escape_string(mut out, std.text.show<i64>(x))?,
+        .Bool(b) => nj_escape_string(mut out, if b { "true" } else { "false" })?,
+        .Decimal(s) => nj_escape_string(mut out, s)?,
+        .BigInt(s) => nj_escape_string(mut out, s)?,
+        .Null => out.push_bytes([34u8, 110u8, 117u8, 108u8, 108u8, 34u8]),
+        _ => out.push_bytes([34u8, 34u8]),
+    }
+}
+
 priv fn nj_emit_ref(mut out: std.bytes.Bytes, v: Value) fails { Error } {
     match v {
         .Null => out.push_bytes([110u8, 117u8, 108u8, 108u8]),
@@ -949,10 +974,7 @@ priv fn nj_emit_ref(mut out: std.bytes.Bytes, v: Value) fails { Error } {
             out.push_byte(123u8)
             for i in 0u64..entries.len() {
                 if i > 0u64 { out.push_byte(44u8) }
-                match entries[i].0 {
-                    .Str(k) => nj_escape_string(mut out, k)?,
-                    _ => out.push_bytes([34u8, 34u8]),
-                }
+                nj_emit_map_key(mut out, entries[i].0.clone())?
                 out.push_byte(58u8)
                 nj_emit_ref(mut out, entries[i].1)?
             }

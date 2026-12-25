@@ -22,6 +22,9 @@ pub struct RowAttrs {
         clickhouse.internal.value_into,
         clickhouse.internal.json_into,
         clickhouse.internal.json_into_option,
+        clickhouse.internal.to_value,
+        clickhouse.internal.from_json,
+        clickhouse.internal.from_json_option,
         clickhouse.internal.row_check_columns,
         clickhouse.internal.row_common_len,
         clickhouse.internal.row_pop_at,
@@ -30,6 +33,7 @@ pub struct RowAttrs {
 pub trait Row {
     fn columns() -> Vec<str>;
     fn from_columns(move cols: Vec<Vec<Value>>) -> Vec<Self> fails { Error };
+    fn to_values(x: Self) -> Vec<Value> fails { Error };
 }
 
 /// Converts one owned cell value into `T` through [[FromValue]].
@@ -185,6 +189,9 @@ priv fn build_row_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let check_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_check_columns")?
     let common_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_common_len")?
     let pop_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.row_pop_at")?
+    let to_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.to_value")?
+    let from_json_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.from_json")?
+    let from_json_opt_fn: std.meta.Def = std.meta.declared_use(s, "clickhouse.internal.from_json_option")?
 
     let b = std.meta.builder(s)
     let cols_local: std.meta.Expr = std.meta.local(mut b, "row_cols")
@@ -249,9 +256,35 @@ priv fn build_row_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     };
     let body: std.meta.Expr = std.meta.let_expr(mut b, "row_cols", cols_ty, quote { move $p0 }, body_inner)
 
-    let fns: Vec<std.meta.ImplFn> = Vec.with_capacity<std.meta.ImplFn>(2u64)
+    let self_param: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let to_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(fields.len())
+    for i in 0u64..fields.len() {
+        let f: std.meta.Field = fields[i].clone()
+        let fname: str = f.name.clone()
+        let fld: std.meta.Expr = quote { $self_param.$(fname).clone() }
+        let fattrs: (str, bool) = row_field_attrs(f)?
+        let is_json: bool = fattrs.1
+        if is_json {
+            match row_option_inner(s, f.ty) {
+                .Some(inner_ty) => {
+                    let call: std.meta.Expr = quote { $from_json_opt_fn::<$(inner_ty)>($fld) }
+                    to_exprs.push(call)
+                },
+                .None => {
+                    let call: std.meta.Expr = quote { $from_json_fn::<$(f.ty)>($fld) }
+                    to_exprs.push(call)
+                },
+            }
+        } else {
+            let call: std.meta.Expr = quote { $to_fn($fld) }
+            to_exprs.push(quote { $call? })
+        }
+    }
+    let to_body: std.meta.Expr = quote { [..$to_exprs] }
+    let fns: Vec<std.meta.ImplFn> = Vec.with_capacity<std.meta.ImplFn>(3u64)
     fns.push(std.meta.ImplFn { name: "columns", overflow: std.meta.OverflowMode.Default, body: cols_body })
     fns.push(std.meta.ImplFn { name: "from_columns", overflow: std.meta.OverflowMode.Default, body })
+    fns.push(std.meta.ImplFn { name: "to_values", overflow: std.meta.OverflowMode.Default, body: to_body })
     std.meta.emit(b, fns)
 }
 
@@ -323,62 +356,20 @@ pub fn Conn.query_rows<T: Row>(mut c: Conn, sql: str) -> Vec<T> needs {
     r.rows_typed<T>()?
 }
 
-/// Streams `sql` block by block, decoding each row into `T` and invoking `on_row` immediately.
-/// Memory stays bounded by one server block. Returning `false` from `on_row` cancels and drains
-/// the query, leaving the connection usable.
-pub fn Conn.query_each_row<T: Row>(mut c: Conn, sql: str, on_row: |move T| -> bool) -> QuerySummary needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock,
-} fails { Error } {
-    let decode_err: Option<Error> = .None
-    let summary: QuerySummary = c.query_each_block(sql, |b: Block| -> bool {
-        let owned: Block = b.clone()
-        let decoded: Result<Vec<T>, Error> = try { .Ok(owned.rows_typed<T>()?) } catch { e => .Err(e) }
-        match decoded {
-            .Err(e) => {
-                decode_err = .Some(move e)
-                false
-            }
-            .Ok(rows) => {
-                for row in move rows {
-                    if !on_row(move row) { return false }
-                }
-                true
-            },
-        }
-    })?
-    if decode_err is .Some(e) { fail e }
-    summary
-}
-
-/// Streams `sql` with server-side parameters, decoding each row into `T` and invoking `on_row`.
-pub fn Conn.query_each_row_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam], on_row: |move T| -> bool) -> QuerySummary needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock,
-} fails { Error } {
-    let decode_err: Option<Error> = .None
-    let summary: QuerySummary = c.query_each_block_params(sql, params, |b: Block| -> bool {
-        let owned: Block = b.clone()
-        let decoded: Result<Vec<T>, Error> = try { .Ok(owned.rows_typed<T>()?) } catch { e => .Err(e) }
-        match decoded {
-            .Err(e) => {
-                decode_err = .Some(move e)
-                false
-            }
-            .Ok(rows) => {
-                for row in move rows {
-                    if !on_row(move row) { return false }
-                }
-                true
-            },
-        }
-    })?
-    if decode_err is .Some(e) { fail e }
-    summary
-}
-
 /// Runs `sql` with server-side parameters and decodes its rows into `T`.
 pub fn Conn.query_rows_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam]) -> Vec<T> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
     let r: QueryResult = c.query_params(sql, params)?
     r.rows_typed<T>()?
+}
+
+
+/// Inserts typed [[Row]] records by converting each through `to_values`.
+pub fn Conn.insert_rows_typed<T: Row>(mut c: Conn, sql: str, move records: Vec<T>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(records.len())
+    for rec in move records { rows.push(T.to_values(rec)?) }
+    c.insert_rows(sql, rows)?
 }

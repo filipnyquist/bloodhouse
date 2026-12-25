@@ -414,7 +414,7 @@ priv fn decode_lc_keys(mut c: Conn, key_type: u64, n: u64) -> Vec<u64> needs { s
 
 // ── Writing ─────────────────────────────────────────────────────────────────
 
-priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block, json_native: bool) fails { Error } {
+priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block, json_native: bool) -> (u64, u64) fails { Error } {
     if rev >= REV_BLOCK_INFO {
         put_varint(mut out, 1u64)
         put_u8(mut out, 0u8)
@@ -424,6 +424,8 @@ priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block, json_native: 
     }
     let n_cols: u64 = b.columns.len()
     let n_rows: u64 = b.rows_len()
+    let native_writes: u64 = 0u64
+    let text_writes: u64 = 0u64
     put_varint(mut out, n_cols)
     put_varint(mut out, n_rows)
     for ci in 0u64..n_cols {
@@ -435,12 +437,14 @@ priv fn encode_block(mut out: std.bytes.Bytes, rev: u64, b: Block, json_native: 
             let spec: TypeSpec = parse_type_name(col.type_name)?
             let data_slice: [Value] = col.data.view_of()
             if json_native && spec is .Json && col.type_name == "JSON" && try_encode_json_native_column(mut out, data_slice)? {
-                ()
+                native_writes += 1u64
             } else {
                 encode_column(mut out, spec, data_slice)?
+                if spec_contains_json(spec) { text_writes += 1u64 }
             }
         }
     }
+    (native_writes, text_writes)
 }
 
 

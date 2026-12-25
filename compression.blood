@@ -73,8 +73,9 @@ priv fn encode_compressed_frames(mut out: std.bytes.Bytes, data: [u8], comp: Com
 }
 
 /// Encodes `block` and appends it as ClickHouse compressed frames to `out`.
-priv fn encode_compressed_block(mut out: std.bytes.Bytes, rev: u64, block: Block, comp: Compression, json_native: bool) fails { Error } {
+priv fn encode_compressed_block(mut out: std.bytes.Bytes, rev: u64, block: Block, comp: Compression, json_native: bool) -> (u64, u64) fails { Error } {
     let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    encode_block(mut raw, rev, block, json_native)?
+    let counts: (u64, u64) = encode_block(mut raw, rev, block, json_native)?
     encode_compressed_frames(mut out, raw.view_of(), comp)?
+    counts
 }

@@ -265,3 +265,71 @@ pub fn QueryResult.column_typed<T: FromValue>(move r: QueryResult, name: str) ->
     }
     Result.Ok(move out)
 }
+
+
+/// Converts an owned Blood value into a ClickHouse [[Value]] for inserts.
+pub trait ToValue {
+    fn to_value(move x: Self) -> Value fails { Error };
+}
+
+impl ToValue for Value {
+    fn to_value(move x: Value) -> Value fails { Error } { move x }
+}
+
+impl ToValue for u8 { fn to_value(move x: u8) -> Value fails { Error } { Value.UInt(x.to_u64()) } }
+impl ToValue for u16 { fn to_value(move x: u16) -> Value fails { Error } { Value.UInt(x.to_u64()) } }
+impl ToValue for u32 { fn to_value(move x: u32) -> Value fails { Error } { Value.UInt(x.to_u64()) } }
+impl ToValue for u64 { fn to_value(move x: u64) -> Value fails { Error } { Value.UInt(x) } }
+impl ToValue for i8 { fn to_value(move x: i8) -> Value fails { Error } { Value.Int(x.to_i64()) } }
+impl ToValue for i16 { fn to_value(move x: i16) -> Value fails { Error } { Value.Int(x.to_i64()) } }
+impl ToValue for i32 { fn to_value(move x: i32) -> Value fails { Error } { Value.Int(x.to_i64()) } }
+impl ToValue for i64 { fn to_value(move x: i64) -> Value fails { Error } { Value.Int(x) } }
+impl ToValue for f32 { fn to_value(move x: f32) -> Value fails { Error } { Value.Float(x.to_f64()) } }
+impl ToValue for f64 { fn to_value(move x: f64) -> Value fails { Error } { Value.Float(x) } }
+impl ToValue for bool { fn to_value(move x: bool) -> Value fails { Error } { Value.Bool(x) } }
+impl ToValue for str { fn to_value(move x: str) -> Value fails { Error } { Value.Str(x) } }
+
+impl ToValue for std.json.Value {
+    fn to_value(move x: std.json.Value) -> Value fails { Error } {
+        Value.Json(std.json.encode(x))
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(move x: Option<T>) -> Value fails { Error } {
+        match move x {
+            .None => Value.Null,
+            .Some { value } => T.to_value(move value)?,
+        }
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(move x: Vec<T>) -> Value fails { Error } {
+        let out: Vec<Value> = Vec.with_capacity<Value>(x.len())
+        for item in move x { out.push(T.to_value(move item)?) }
+        Value.Array(move out)
+    }
+}
+
+/// Converts any [[ToValue]] into a [[Value]] for inserts.
+@inline
+pub fn clickhouse.internal.to_value<T: ToValue>(move x: T) -> Value fails { Error } {
+    T.to_value(move x)?
+}
+
+
+/// Converts a `std.Json` value into a JSON-typed [[Value]] for typed row inserts.
+@inline
+pub fn clickhouse.internal.from_json<T: std.Json>(x: T) -> Value {
+    Value.from_json(x)
+}
+
+/// Converts an optional `std.Json` value into a JSON-typed [[Value]] or null.
+@inline
+pub fn clickhouse.internal.from_json_option<T: std.Json>(move x: Option<T>) -> Value {
+    match move x {
+        .None => Value.Null,
+        .Some { value } => Value.from_json(value),
+    }
+}

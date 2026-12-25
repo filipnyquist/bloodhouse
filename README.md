@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.5 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.6 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.5" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.6" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]

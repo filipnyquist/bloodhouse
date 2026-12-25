@@ -1656,3 +1656,45 @@ test "native JSON parser and shared decoder tolerate truncated prefixes" {
         let _r: Result<Value, Error> = try { .Ok(nj_decode_shared_blob(full.view_range(0u64, len))?) } catch { e => .Err(e) }
     }
 }
+
+test "native JSON exotic shared tags and Variant columns" {
+    let bf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bf.push_bytes([0x31u8, 0x80u8, 0x3Fu8])
+    assert nj_decode_shared_blob(bf.view_of())? == Value.Float(1.0f64)
+
+    let iv: std.bytes.Bytes = std.bytes.Bytes.new()
+    iv.push_bytes([0x22u8, 3u8]); put_i64(mut iv, 42i64)
+    assert nj_decode_shared_blob(iv.view_of())? == Value.Int(42i64)
+
+    let tm: std.bytes.Bytes = std.bytes.Bytes.new()
+    tm.push_byte(0x32u8); put_u32_le(mut tm, 3661u32)
+    assert nj_decode_shared_blob(tm.view_of())? == Value.Str("01:01:01")
+
+    let t6: std.bytes.Bytes = std.bytes.Bytes.new()
+    t6.push_bytes([0x34u8, 3u8]); put_i64(mut t6, 3_661_789i64)
+    assert nj_decode_shared_blob(t6.view_of())? == Value.Str("01:01:01.789")
+
+    let d5: Vec<u8> = decimal_parse("12.34", 64u64, 2u8)?
+    let db: std.bytes.Bytes = std.bytes.Bytes.new()
+    db.push_bytes([0x3Au8, 10u8, 2u8]); db.push_bytes(d5.view_of())
+    let Option.Some(dtxt) = nj_decode_shared_blob(db.view_of())?.as_decimal() else { assert false; return }
+    assert dtxt == "12.34"
+
+    let bi: Vec<u8> = bigint_parse("-1", 64u64, true)?
+    let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+    bb.push_byte(0x39u8); bb.push_bytes(bi.view_of())
+    assert nj_decode_shared_blob(bb.view_of())? == Value.BigInt("-1")
+}
+
+test "live top-level Variant column decodes" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        let res: QueryResult = conn.query("SELECT CAST(toUInt64(42) AS Variant(String, UInt64)) AS v")?
+        let rows: Vec<Vec<Value>> = res.rows()
+        assert rows.len() == 1u64
+        assert rows[0u64][0u64] == Value.UInt(42u64)
+    }
+}

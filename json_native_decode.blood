@@ -105,7 +105,7 @@ priv fn nj_tuple_elem_type(arg: str) -> str {
 
 @inline(always)
 priv fn nj_spec_contains_json_dynamic(name: str) -> bool {
-    std.text.contains(name, "JSON") || std.text.contains(name, "Dynamic")
+    std.text.contains(name, "JSON") || std.text.contains(name, "Dynamic") || std.text.contains(name, "Variant")
 }
 
 priv fn nj_json_typed_paths(inner: str) -> Vec<(str, str)> {
@@ -210,6 +210,20 @@ priv fn read_native_col_state(mut c: Conn, type_name: str) -> NativeColState nee
         let ks: NativeColState = read_native_col_state(mut c, raw_args[0u64])?
         let vs: NativeColState = read_native_col_state(mut c, raw_args[1u64])?
         return .Map { key: Box.new(move ks), value: Box.new(move vs) }
+    }
+    if nj_wrap(s, "Variant(") is .Some(inner) {
+        let raw_args: Vec<str> = nj_split_args(inner)
+        let names: Vec<str> = Vec.with_capacity<str>(raw_args.len())
+        for a in raw_args { names.push(nj_tuple_elem_type(a)) }
+        names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+        let mode: u64 = read_u64(mut c)?
+        if mode != 0u64 { fail Error.Unsupported("unsupported Variant discriminators mode ${mode}") }
+        let cols: Vec<NativeColState> = Vec.with_capacity<NativeColState>(names.len())
+        for i in 0u64..names.len() {
+            let st: NativeColState = read_native_col_state(mut c, names[i])?
+            cols.push(move st)
+        }
+        return .Dynamic(DynamicReadState { names, cols })
     }
     .Standard(parse_type_name(s)?)
 }
@@ -560,6 +574,11 @@ priv enum NjSType {
     Tuple { items: Vec<NjSType> },
     Nullable { inner: Box<NjSType> },
     Map { key: Box<NjSType>, value: Box<NjSType> },
+    Interval { kind: u8 },
+    BFloat16,
+    Time { scale: u8 },
+    Decimal512 { scale: u8 },
+    BigInt512 { signed: bool },
 }
 
 priv fn nj_parse_stype(data: [u8], at0: u64) -> (NjSType, u64) fails { Error } {
@@ -666,6 +685,23 @@ priv fn nj_parse_stype(data: [u8], at0: u64) -> (NjSType, u64) fails { Error } {
         let (nr, a7): (u64, u64) = nj_read_leb(data, pos)?; pos = a7
         for _ in 0u64..nr { let (_, a8): (str, u64) = nj_read_leb_str(data, pos)?; pos = a8 }
         return (NjSType.Json, pos)
+    }
+    if tag == 0x22u64 {
+        if at >= data.len { fail Error.Protocol("truncated interval kind") }
+        return (NjSType.Interval { kind: data[at] }, at + 1u64)
+    }
+    if tag == 0x31u64 { return (NjSType.BFloat16, at) }
+    if tag == 0x32u64 { return (NjSType.Time { scale: 0u8 }, at) }
+    if tag == 0x34u64 {
+        if at >= data.len { fail Error.Protocol("truncated time64 descriptor") }
+        return (NjSType.Time { scale: data[at] }, at + 1u64)
+    }
+    if tag == 0x38u64 || tag == 0x39u64 {
+        return (NjSType.BigInt512 { signed: tag == 0x39u64 }, at)
+    }
+    if tag == 0x3Au64 {
+        if at + 2u64 > data.len { fail Error.Protocol("truncated decimal512 descriptor") }
+        return (NjSType.Decimal512 { scale: data[at + 1u64] }, at + 2u64)
     }
     fail Error.Unsupported("unsupported shared variant type tag ${tag}")
 }
@@ -811,6 +847,41 @@ priv fn nj_read_stype_value(data: [u8], at0: u64, ty: NjSType) -> (Value, u64) f
             }
             (Value.Map(move pairs), pos)
         },
+        .Interval { kind: _ } => {
+            if at0 + 8u64 > data.len { fail Error.Protocol("truncated interval") }
+            let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 8u64])
+            (Value.Int(std.bytes.load_u64_le(tmp.view_of(), 0u64).to_i64()), at0 + 8u64)
+        },
+        .BFloat16 => {
+            if at0 + 2u64 > data.len { fail Error.Protocol("truncated bfloat16") }
+            let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 2u64])
+            let bits: u32 = std.bytes.load_u16_le(tmp.view_of(), 0u64).to_u32() << 16u32
+            let f: f32 = std.f32.from_bits(bits)
+            (Value.Float(f.to_f64()), at0 + 2u64)
+        },
+        .Time { scale } => {
+            if scale == 0u8 {
+                if at0 + 4u64 > data.len { fail Error.Protocol("truncated time") }
+                let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 4u64])
+                let secs: i64 = std.bytes.load_u32_le(tmp.view_of(), 0u64).to_i64()
+                (Value.Str(nj_format_time(secs, 0u8)), at0 + 4u64)
+            } else {
+                if at0 + 8u64 > data.len { fail Error.Protocol("truncated time64") }
+                let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 8u64])
+                let ticks: i64 = std.bytes.load_u64_le(tmp.view_of(), 0u64).to_i64()
+                (Value.Str(nj_format_time(ticks, scale)), at0 + 8u64)
+            }
+        },
+        .Decimal512 { scale } => {
+            if at0 + 64u64 > data.len { fail Error.Protocol("truncated decimal512") }
+            let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 64u64])
+            (Value.Decimal(decimal_format(tmp.view_of(), scale)), at0 + 64u64)
+        },
+        .BigInt512 { signed } => {
+            if at0 + 64u64 > data.len { fail Error.Protocol("truncated 512-bit integer") }
+            let tmp: Vec<u8> = std.slice.to_vec(data[at0..at0 + 64u64])
+            (Value.BigInt(bigint_format(tmp.view_of(), signed)), at0 + 64u64)
+        },
         .Dynamic => {
             let (vt, a1): (NjSType, u64) = nj_parse_stype(data, at0)?
             nj_read_stype_value(data, a1, vt)?
@@ -870,6 +941,32 @@ priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
         i += 1u64
     }
     out.push_byte(34u8)
+}
+
+priv fn nj_format_time(ticks: i64, scale: u8) -> str {
+    let mult: i64 = 1i64
+    for _ in 0u8..scale { mult *= 10i64 }
+    let total: i64 = if ticks >= 0i64 { ticks / mult } else { 0i64 }
+    let frac: i64 = ticks - total * mult
+    let hh: i64 = (total / 3600i64) % 24i64
+    let mm: i64 = (total % 3600i64) / 60i64
+    let ss: i64 = total % 60i64
+    let out: str = ""
+    if hh < 10i64 { std.text.push(mut out, "0") }
+    std.text.push_u64(mut out, hh.to_u64())
+    std.text.push(mut out, ":")
+    if mm < 10i64 { std.text.push(mut out, "0") }
+    std.text.push_u64(mut out, mm.to_u64())
+    std.text.push(mut out, ":")
+    if ss < 10i64 { std.text.push(mut out, "0") }
+    std.text.push_u64(mut out, ss.to_u64())
+    if scale > 0u8 {
+        std.text.push(mut out, ".")
+        let digits: str = std.text.show<i64>(frac)
+        for _ in digits.len()..scale.to_u64() { std.text.push(mut out, "0") }
+        std.text.push(mut out, digits)
+    }
+    out
 }
 
 priv fn nj_format_dt64(ticks: i64, scale: u8) -> str fails { Error } {

@@ -206,6 +206,24 @@ priv fn decode_column_data(mut c: Conn, spec: TypeSpec, n: u64) -> Vec<Value> ne
                 out.push(Value.BigInt(bigint_format(bytes.view_of(), false)))
             }
         }
+        .Int512 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 64u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), true)))
+            }
+        }
+        .UInt512 => {
+            for _ in 0u64..n {
+                let bytes: Vec<u8> = read_bytes_vec(mut c, 64u64)?
+                out.push(Value.BigInt(bigint_format(bytes.view_of(), false)))
+            }
+        }
+        .BFloat16 => {
+            for _ in 0u64..n {
+                let bits: u32 = read_u16(mut c)?.to_u32() << 16u32
+                out.push(Value.Float(std.f32.from_bits(bits).to_f64()))
+            }
+        }
         .Decimal { width, scale } => {
             for _ in 0u64..n {
                 let bytes: Vec<u8> = read_bytes_vec(mut c, width.to_u64())?
@@ -512,6 +530,9 @@ priv fn default_value(spec: TypeSpec) -> Value {
         .UInt128 => Value.BigInt("0"),
         .Int256 => Value.BigInt("0"),
         .UInt256 => Value.BigInt("0"),
+        .Int512 => Value.BigInt("0"),
+        .UInt512 => Value.BigInt("0"),
+        .BFloat16 => Value.Float(0.0f64),
         .Decimal { width, scale } => {
             let z: Vec<u8> = bi_wrap_zero(width.to_u64())
             Value.Decimal(decimal_format(z.view_of(), scale))
@@ -731,6 +752,22 @@ priv fn encode_column_data(mut out: std.bytes.Bytes, spec: TypeSpec, vals: [Valu
         .UInt128 => encode_bigint_values(mut out, vals, 16u64, false)?,
         .Int256 => encode_bigint_values(mut out, vals, 32u64, true)?,
         .UInt256 => encode_bigint_values(mut out, vals, 32u64, false)?,
+        .Int512 => encode_bigint_values(mut out, vals, 64u64, true)?,
+        .UInt512 => encode_bigint_values(mut out, vals, 64u64, false)?,
+        .BFloat16 => {
+            for i in 0u64..vals.len() {
+                let f: f32 = want_f64(vals[i].clone(), "BFloat16")?.to_f32()
+                let bits: u32 = f.to_bits()
+                let is_nan: bool = (bits & 0x7F80_0000u32) == 0x7F80_0000u32 && (bits & 0x007F_FFFFu32) != 0u32
+                let rounded: u32 = if is_nan {
+                    (bits >> 16u32) | 0x0040u32
+                } else {
+                    let lsb: u32 = (bits >> 16u32) & 1u32
+                    (bits + 0x7FFFu32 + lsb) >> 16u32
+                }
+                put_u16_le(mut out, rounded.to_u16())
+            }
+        },
         .Decimal { width, scale } => encode_decimal_values(mut out, vals, width.to_u64(), scale)?,
         .Nothing => {
             for _ in 0u64..vals.len() { put_u8(mut out, 0u8) }

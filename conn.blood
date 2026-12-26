@@ -581,6 +581,8 @@ priv fn skip_column_data(mut c: Conn, spec: TypeSpec, n: u64) needs {
         .IPv6 => skip_bytes(mut c, n * 16u64)?,
         .Int128 | .UInt128 => skip_bytes(mut c, n * 16u64)?,
         .Int256 | .UInt256 => skip_bytes(mut c, n * 32u64)?,
+        .Int512 | .UInt512 => skip_bytes(mut c, n * 64u64)?,
+        .BFloat16 => skip_bytes(mut c, n * 2u64)?,
         .FixedString { width } => skip_bytes(mut c, n * width)?,
         .Decimal { width, scale: _ } => skip_bytes(mut c, n * width.to_u64())?,
         .String => {

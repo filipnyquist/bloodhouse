@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.10 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.11 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.10" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.11" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -393,7 +393,7 @@ let profile: Profile = raw[0u64].clone().into_json<Profile>()?
 |---|---|---|
 | `UInt8`/`16`/`32`/`64` | `UInt(u64)` | `UInt`, `Int` (non-negative), `Bool` |
 | `Int8`/`16`/`32`/`64` | `Int(i64)` | `Int`, `UInt` (in range), `Bool` |
-| `Float32`/`Float64` | `Float(f64)` | `Float`, `UInt`, `Int` |
+| `Float32`/`Float64`/`BFloat16` | `Float(f64)` | `Float`, `UInt`, `Int` |
 | `Bool` | `Bool(bool)` | `Bool`, `UInt`, `Int` |
 | `String` | `Str(str)` if valid UTF-8, else `Bytes(Vec<u8>)` | `Str`, `Bytes` |
 | `FixedString(N)` | `Bytes(Vec<u8>)` (raw N bytes, padding kept) | `Str`, `Bytes` (zero-padded) |
@@ -411,8 +411,8 @@ let profile: Profile = raw[0u64].clone().into_json<Profile>()?
 | `LowCardinality(T)` | inner value type | inner value type (dictionary-encoded) |
 | `LowCardinality(Nullable(T))` | `Null` or inner value | `Null` or inner value |
 | `SimpleAggregateFunction(f, T)` | inner `T` | inner `T` |
-| `Decimal(P, S)`, `Decimal32/64/128/256(S)` | `Decimal(str)` with exactly `S` fractional digits | `Decimal`, `Str`, `Int`, `UInt` |
-| `Int128`, `UInt128`, `Int256`, `UInt256` | `BigInt(str)` decimal | `BigInt`, `Str`, `Int`, `UInt` |
+| `Decimal(P, S)`, `Decimal32/64/128/256/512(S)` | `Decimal(str)` with exactly `S` fractional digits | `Decimal`, `Str`, `Int`, `UInt` |
+| `Int128`/`UInt128`, `Int256`/`UInt256`, `Int512`/`UInt512` | `BigInt(str)` decimal | `BigInt`, `Str`, `Int`, `UInt` |
 | `JSON`, `JSON(...)` | `Json(str)` compact UTF-8 JSON text | `Json`, `Str` (JSON text), `Null` (`{}`) |
 | `Nothing`, `Null` | `Null` (one zero byte per value on the wire) | any value (writes zero) |
 | `IntervalYear`…`IntervalNanosecond` | `Int(i64)` | `Int`, `UInt` |
@@ -422,8 +422,8 @@ Type strings are parsed by `parse_type_name` into [[TypeSpec]]; unsupported type
 `Error.UnsupportedType(type_name)` rather than silently mis-decoding.
 
 `Decimal(P, S)` maps to 4 bytes for `P <= 9`, 8 bytes for `P <= 18`, 16 bytes for `P <= 38`,
-and 32 bytes for `P <= 76`. Decimal strings are parsed and formatted with exact fixed-width
-big-integer arithmetic; decimal columns are signed.
+32 bytes for `P <= 76`, and 64 bytes for `P <= 153` (also `Decimal512(S)`). Decimal strings are
+parsed and formatted with exact fixed-width big-integer arithmetic; decimal columns are signed.
 
 Not yet supported: legacy `Object('json')`, `LowCardinality(JSON)`, `Dynamic`, `Variant`,
 `AggregateFunction`, `Nested` (ClickHouse flattens it into separate array columns), and

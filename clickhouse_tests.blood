@@ -1704,3 +1704,36 @@ test "live top-level Variant column decodes" {
         assert rows[0u64][1u64] == Value.UInt(7u64)
     }
 }
+
+test "parse_type_name parses 512-bit, Decimal512 and BFloat16 types" {
+    assert (parse_type_name("Int512")?) is TypeSpec.Int512
+    assert (parse_type_name("UInt512")?) is TypeSpec.UInt512
+    assert (parse_type_name("BFloat16")?) is TypeSpec.BFloat16
+    assert (parse_type_name("Decimal512(2)")?) is .Decimal { width: 64u8, scale: 2u8 }
+    assert (parse_type_name("Decimal(153, 4)")?) is .Decimal { width: 64u8, scale: 4u8 }
+}
+
+test "live 512-bit integers, Decimal512 and BFloat16 round-trip" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("CLICKHOUSE_TEST_URL") ?? ""
+        if url.is_empty() { return }
+        let conn: Conn = connect(Config.from_url(url)?)?
+        defer conn.close()
+        if conn.server.version_major < 26u64 { return }
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_512")?
+        let _ = conn.execute("CREATE TABLE blood_ch_512 (id UInt8, i Int512, u UInt512, d Decimal512(2), b BFloat16) ENGINE = Memory")?
+        let big_i: str = "-1234567890123456789012345678901234567890"
+        let big_u: str = "1234567890123456789012345678901234567890"
+        let _ = conn.insert_rows("INSERT INTO blood_ch_512 (id, i, u, d, b) VALUES", [
+            [Value.UInt(1u64), Value.BigInt(big_i.clone()), Value.BigInt(big_u.clone()), Value.Decimal("12.34"), Value.Float(1.5f64)],
+        ])?
+        let res: QueryResult = conn.query("SELECT id, i, u, d, b FROM blood_ch_512")?
+        let got: Vec<Vec<Value>> = res.rows()
+        assert got.len() == 1u64
+        assert got[0u64][1u64] == Value.BigInt(big_i)
+        assert got[0u64][2u64] == Value.BigInt(big_u)
+        assert got[0u64][3u64] == Value.Decimal("12.34")
+        assert got[0u64][4u64] == Value.Float(1.5f64)
+        let _ = conn.execute("DROP TABLE IF EXISTS blood_ch_512")?
+    }
+}

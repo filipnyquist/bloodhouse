@@ -55,7 +55,10 @@ pub enum TypeSpec {
     UInt128,
     Int256,
     UInt256,
+    Int512,
+    UInt512,
     Float32,
+    BFloat16,
     Float64,
     Bool,
     String,
@@ -326,6 +329,9 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
     if s == "UInt128" { return .UInt128 }
     if s == "Int256" { return .Int256 }
     if s == "UInt256" { return .UInt256 }
+    if s == "Int512" { return .Int512 }
+    if s == "UInt512" { return .UInt512 }
+    if s == "BFloat16" { return .BFloat16 }
     if s == "Nothing" || s == "Null" { return .Nothing }
     if s == "IntervalYear" || s == "IntervalQuarter" || s == "IntervalMonth"
         || s == "IntervalWeek" || s == "IntervalDay" || s == "IntervalHour"
@@ -417,6 +423,11 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
         if sc > 76u64 { fail Error.Protocol("Decimal256 scale out of range: ${s}") }
         return .Decimal { width: 32u8, scale: sc.to_u8() }
     }
+    if strip_wrapper(s, "Decimal512(") is .Some(inner) {
+        let sc: u64 = parse_unsigned_digits(inner) ?? fail Error.Protocol("malformed Decimal512 type: ${s}")
+        if sc > 153u64 { fail Error.Protocol("Decimal512 scale out of range: ${s}") }
+        return .Decimal { width: 64u8, scale: sc.to_u8() }
+    }
     if strip_wrapper(s, "Decimal(") is .Some(inner) {
         let args: Vec<str> = split_type_args(inner)
         if args.len() != 2u64 { fail Error.Protocol("malformed Decimal type: ${s}") }
@@ -429,6 +440,7 @@ pub fn parse_type_name(name: str) -> TypeSpec fails { Error } {
             else if p <= 18u64 { 8u64 }
             else if p <= 38u64 { 16u64 }
             else if p <= 76u64 { 32u64 }
+            else if p <= 153u64 { 64u64 }
             else { fail Error.UnsupportedType(s) }
         return .Decimal { width: width.to_u8(), scale: sc.to_u8() }
     }

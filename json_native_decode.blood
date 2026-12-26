@@ -1514,7 +1514,7 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
         if items.len() > 0u64 {
             let tree: Vec<NnNode> = nn_build(items, 0u64)?
             for r in 0u64..n {
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
                 buf.push_byte(123u8)
                 nn_emit_children(mut buf, tree, r, typed_vals, dyn_vals)?
                 buf.push_byte(125u8)
@@ -1538,7 +1538,7 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
             let v: Value = shared_rows[r][i].1.clone()
             if !(v is Value.Null) { leaves.push((shared_rows[r][i].0.clone(), move v)) }
         }
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
         nj_emit_leaves(mut buf, mut leaves)?
         let text: str = try { buf.into_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
         out.push(Value.Json(move text))

@@ -356,6 +356,22 @@ pub fn Conn.query_rows<T: Row>(mut c: Conn, sql: str) -> Vec<T> needs {
     r.rows_typed<T>()?
 }
 
+/// Runs `sql` with extra settings and decodes its rows into `T`.
+pub fn Conn.query_rows_with_settings<T: Row>(mut c: Conn, sql: str, settings: [Setting]) -> Vec<T> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let r: QueryResult = c.query_with_settings(sql, settings)?
+    r.rows_typed<T>()?
+}
+
+/// Runs `sql` with extra settings and server-side parameters and decodes its rows into `T`.
+pub fn Conn.query_rows_params_with_settings<T: Row>(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam]) -> Vec<T> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let r: QueryResult = c.query_params_with_settings(sql, settings, params)?
+    r.rows_typed<T>()?
+}
+
 /// Runs `sql` with server-side parameters and decodes its rows into `T`.
 pub fn Conn.query_rows_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam]) -> Vec<T> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
@@ -372,4 +388,14 @@ pub fn Conn.insert_rows_typed<T: Row>(mut c: Conn, sql: str, move records: Vec<T
     let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(records.len())
     for rec in move records { rows.push(T.to_values(rec)?) }
     c.insert_rows(sql, rows)?
+}
+
+
+/// Inserts typed [[Row]] records with server-side parameters in `sql`.
+pub fn Conn.insert_rows_typed_params<T: Row>(mut c: Conn, sql: str, params: [QueryParam], move records: Vec<T>) -> u64 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let rows: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(records.len())
+    for rec in move records { rows.push(T.to_values(rec)?) }
+    c.insert_rows_params(sql, params, rows)?
 }

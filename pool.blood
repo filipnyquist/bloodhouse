@@ -487,6 +487,51 @@ pub fn Pool.insert_rows_typed<T: Row>(p: Pool, sql: str, move records: Vec<T>) -
     finish_lease(p, move lease, move ran)?
 }
 
+/// Checks out a connection, runs [[Conn.query_rows_with_settings]], and returns it to the pool.
+pub fn Pool.query_rows_with_settings<T: Row>(p: Pool, sql: str, settings: [Setting]) -> Vec<T> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<Vec<T>, Error> = try { .Ok(lease.conn.query_rows_with_settings<T>(sql, settings)?) } catch { e => .Err(e) }
+    finish_lease(p, move lease, move ran)?
+}
+
+/// Checks out a connection, runs [[Conn.query_rows_params_with_settings]], and returns it to the pool.
+pub fn Pool.query_rows_params_with_settings<T: Row>(p: Pool, sql: str, settings: [Setting], params: [QueryParam]) -> Vec<T> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<Vec<T>, Error> = try { .Ok(lease.conn.query_rows_params_with_settings<T>(sql, settings, params)?) } catch { e => .Err(e) }
+    finish_lease(p, move lease, move ran)?
+}
+
+/// Checks out a connection, runs [[Conn.query_each_row_with_settings]], and returns it to the pool.
+pub fn Pool.query_each_row_with_settings<T: Row>(p: Pool, sql: str, settings: [Setting], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<QuerySummary, Error> = try { .Ok(lease.conn.query_each_row_with_settings<T>(sql, settings, on_row)?) } catch { e => .Err(e) }
+    finish_lease(p, move lease, move ran)?
+}
+
+/// Checks out a connection, runs [[Conn.query_each_row_params_with_settings]], and returns it to the pool.
+pub fn Pool.query_each_row_params_with_settings<T: Row>(p: Pool, sql: str, settings: [Setting], params: [QueryParam], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<QuerySummary, Error> = try { .Ok(lease.conn.query_each_row_params_with_settings<T>(sql, settings, params, on_row)?) } catch { e => .Err(e) }
+    finish_lease(p, move lease, move ran)?
+}
+
+/// Checks out a connection, runs [[Conn.insert_rows_typed_params]], and returns it to the pool.
+pub fn Pool.insert_rows_typed_params<T: Row>(p: Pool, sql: str, params: [QueryParam], move records: Vec<T>) -> u64 needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { Error } {
+    let lease: Lease = p.acquire()?
+    let ran: Result<u64, Error> = try { .Ok(lease.conn.insert_rows_typed_params<T>(sql, params, move records)?) } catch { e => .Err(e) }
+    finish_lease(p, move lease, move ran)?
+}
+
 /// Checks out a connection, runs [[Conn.query_rows]], and returns it to the pool.
 pub fn Pool.query_rows<T: Row>(p: Pool, sql: str) -> Vec<T> needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,

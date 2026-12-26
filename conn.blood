@@ -1258,6 +1258,20 @@ pub fn Conn.query_each_row_params<T: Row>(mut c: Conn, sql: str, params: [QueryP
     stream_query_row_internal<T>(mut c, sql, [], params, on_row)?
 }
 
+/// Streaming typed-row query with extra query settings.
+pub fn Conn.query_each_row_with_settings<T: Row>(mut c: Conn, sql: str, settings: [Setting], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_row_internal<T>(mut c, sql, settings, [], on_row)?
+}
+
+/// Streaming typed-row query with extra settings and server-side parameters.
+pub fn Conn.query_each_row_params_with_settings<T: Row>(mut c: Conn, sql: str, settings: [Setting], params: [QueryParam], on_row: |move T| -> bool) -> QuerySummary needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    stream_query_row_internal<T>(mut c, sql, settings, params, on_row)?
+}
+
 /// Runs a statement and discards any returned rows (DDL, `INSERT ... SELECT`, etc.).
 pub fn Conn.execute(mut c: Conn, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     run_query(mut c, sql, [], [])?

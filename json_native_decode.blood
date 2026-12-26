@@ -914,8 +914,12 @@ priv fn nj_decode_shared_blob(data: [u8]) -> Value fails { Error } {
 // ── JSON text emission from decoded path leaves ─────────────────────────────
 
 priv fn nj_escape_string(mut out: std.bytes.Bytes, s: str) fails { Error } {
-    out.push_byte(34u8)
     let bytes: [u8] = s
+    nj_escape_raw_bytes(mut out, bytes)?
+}
+
+priv fn nj_escape_raw_bytes(mut out: std.bytes.Bytes, bytes: [u8]) fails { Error } {
+    out.push_byte(34u8)
     let hex: str = "0123456789abcdef"
     let i: u64 = 0u64
     while i < bytes.len {
@@ -1248,10 +1252,69 @@ priv fn nj_read_shared_rows(mut c: Conn, n: u64) -> Vec<Vec<(str, Value)>> needs
     rows
 }
 
+priv fn nj_read_json_string_raw(mut c: Conn, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let len: u64 = read_varint(mut c)?
+    if len > 1_073_741_824u64 { fail Error.Protocol("JSON string too large") }
+    conn_need(mut c, len)?
+    let view: [u8] = c.rx.view_range(c.pos, c.pos + len)
+    nj_escape_raw_bytes(mut out, view)?
+    c.pos += len
+}
+
 priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Vec<Value> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
     let disc: Vec<u8> = read_bytes_vec(mut c, n)?
+    // Fast path for the common JSON array path: Array(Nullable(String)) with no shared rows.
+    if state.names.len() == 2u64 && state.names[0u64] == "Array(Nullable(String))" && state.names[1u64] == "SharedVariant" {
+        let simple: bool = true
+        let present: u64 = 0u64
+        for i in 0u64..n {
+            if disc[i] == 0u8 { present += 1u64 }
+            else if disc[i] != 255u8 { simple = false; break }
+        }
+        if simple {
+            let offsets: Vec<u64> = Vec.with_capacity<u64>(present)
+            for _ in 0u64..present { offsets.push(read_u64(mut c)?) }
+            let total: u64 = if present == 0u64 { 0u64 } else { offsets[present - 1u64] }
+            let nulls: Vec<u8> = read_bytes_vec(mut c, total)?
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let pi: u64 = 0u64
+            let el: u64 = 0u64
+            for row in 0u64..n {
+                if disc[row] != 0u8 {
+                    out.push(Value.Null)
+                    continue
+                }
+                let end: u64 = offsets[pi]
+                pi += 1u64
+                if end < el || end > total { fail Error.Protocol("array offsets not monotonic") }
+                buf.clear()
+                buf.push_byte(91u8)
+                let cnt: u64 = end - el
+                for j in 0u64..cnt {
+                    if j > 0u64 { buf.push_byte(44u8) }
+                    if nulls[el] != 0u8 {
+                        buf.push_bytes([110u8, 117u8, 108u8, 108u8])
+                    } else {
+                        nj_read_json_string_raw(mut c, mut buf)?
+                    }
+                    el += 1u64
+                }
+                buf.push_byte(93u8)
+                let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON array text") }
+                out.push(Value.Json(move text))
+            }
+            return out
+        }
+    }
+    nj_read_dynamic_after_disc(mut c, state, n, disc)?
+}
+
+priv fn nj_read_dynamic_after_disc(mut c: Conn, state: DynamicReadState, n: u64, disc: Vec<u8>) -> Vec<Value> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
     let k: u64 = state.names.len()
     let counts: Vec<u64> = Vec.filled<u64>(k, 0u64)
     for i in 0u64..n {

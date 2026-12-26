@@ -68,7 +68,7 @@ ClickHouse native TCP protocol client (`namespace clickhouse`). Depends on `std`
 Add the package to a Blood project:
 
 ```sh
-blood pkg add github:filipnyquist/bloodhouse@v0.8.8 --name clickhouse --caps Clock,Fs,Net,Random
+blood pkg add github:filipnyquist/bloodhouse@v0.8.9 --name clickhouse --caps Clock,Fs,Net,Random
 ```
 
 The repository is `bloodhouse` while the package/namespace is `clickhouse`, so pass
@@ -81,7 +81,7 @@ Package {
     deps: [
         Dep {
             name: "clickhouse"
-            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.8" }
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.8.9" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -545,7 +545,7 @@ a `(id UInt64, payload JSON)` Memory table, 200,000 rows of a 113-byte nested pa
 | Operation (200,000 rows) | `JSON` column | `String` column (same bytes) |
 |---|---|---|
 | `INSERT` | **82 ms** (~2.4M rows/s, ~264 MiB/s payload) | 21 ms (~9.5M rows/s) |
-| `SELECT` buffered (`ORDER BY id`) | **58 ms** (~3.4M rows/s, ~390 MiB/s payload) | 11 ms (~18M rows/s) |
+| `SELECT` buffered (`ORDER BY id`) | **56 ms** (~3.6M rows/s, ~404 MiB/s payload) | 11 ms (~18M rows/s) |
 
 `INSERT` uses the native typed-path encoder: the client parses each row once, groups values into
 per-path typed dynamic columns (`String`, `Int64`, `UInt64`, `Float64`, `Bool`,
@@ -559,7 +559,7 @@ when client parser CPU matters more than server parsing.
 
 `SELECT` reads native binary JSON blocks and rebuilds JSON text on the client (a block-level
 path tree and zero-copy value emitter), avoiding ClickHouse's single-threaded JSON-to-text
-serialization: ~58 ms versus ~107 ms with the earlier text-read path (~46% faster) and ~120 ms
+serialization: ~56 ms versus ~107 ms with the earlier text-read path (~48% faster) and ~120 ms
 for the server's own `toString(payload)` path. Typed JSON paths render Date/DateTime/UUID/Decimal
 values and shared-variant blobs properly instead of dropping typed date/time values.
 

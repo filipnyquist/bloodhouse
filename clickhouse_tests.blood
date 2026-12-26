@@ -183,6 +183,11 @@ test "live TLS handshake and query with explicit roots" {
         assert rows.len() == 1u64
         assert rows[0u64][0u64] == Value.Str("tls-ok")
         assert rows[0u64][1u64] == Value.UInt(7u64)
+        let res2: QueryResult = conn.query("SELECT CAST([toUInt64(1), toUInt64(2)] AS Dynamic) AS d")?
+        match res2.rows()[0u64][0u64].clone() {
+            Value.Array(items) => assert items.len() == 2u64 && items[1u64] == Value.UInt(2u64),
+            _ => assert false,
+        }
     }
 }
 

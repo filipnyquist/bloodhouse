@@ -1261,7 +1261,7 @@ priv fn nj_read_json_string_raw(mut c: Conn, mut out: std.bytes.Bytes) needs { s
     c.pos += len
 }
 
-priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Vec<Value> needs {
+priv fn nj_read_json_path_data(mut c: Conn, state: DynamicReadState, n: u64) -> Vec<Value> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
     let disc: Vec<u8> = read_bytes_vec(mut c, n)?
@@ -1279,7 +1279,6 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
             let total: u64 = if present == 0u64 { 0u64 } else { offsets[present - 1u64] }
             let nulls: Vec<u8> = read_bytes_vec(mut c, total)?
             let out: Vec<Value> = Vec.with_capacity<Value>(n)
-            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
             let pi: u64 = 0u64
             let el: u64 = 0u64
             for row in 0u64..n {
@@ -1290,7 +1289,7 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
                 let end: u64 = offsets[pi]
                 pi += 1u64
                 if end < el || end > total { fail Error.Protocol("array offsets not monotonic") }
-                buf.clear()
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
                 buf.push_byte(91u8)
                 let cnt: u64 = end - el
                 for j in 0u64..cnt {
@@ -1303,7 +1302,7 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
                     el += 1u64
                 }
                 buf.push_byte(93u8)
-                let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON array text") }
+                let text: str = try { buf.into_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON array text") }
                 out.push(Value.Json(move text))
             }
             return out
@@ -1322,6 +1321,13 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
             }
         }
     }
+    nj_read_dynamic_after_disc(mut c, state, n, disc)?
+}
+
+priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Vec<Value> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock,
+} fails { Error } {
+    let disc: Vec<u8> = read_bytes_vec(mut c, n)?
     nj_read_dynamic_after_disc(mut c, state, n, disc)?
 }
 
@@ -1488,13 +1494,11 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
     }
     let dyn_vals: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(state.dyn_cols.len())
     for i in 0u64..state.dyn_cols.len() {
-        let col: NativeColState = NativeColState.Dynamic(state.dyn_cols[i].clone())
-        dyn_vals.push(read_native_col_data(mut c, col, n)?)
+        dyn_vals.push(nj_read_json_path_data(mut c, state.dyn_cols[i].clone(), n)?)
     }
     let shared_rows: Vec<Vec<(str, Value)>> = nj_read_shared_rows(mut c, n)?
     let any_shared: bool = shared_rows.len() > 0u64
     let out: Vec<Value> = Vec.with_capacity<Value>(n)
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if !any_shared {
         // Common case: build the dotted-path tree once for the whole block.
         let items: Vec<NnLeaf> = Vec.with_capacity<NnLeaf>(state.typed.len() + state.dyn_paths.len())
@@ -1510,11 +1514,11 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
         if items.len() > 0u64 {
             let tree: Vec<NnNode> = nn_build(items, 0u64)?
             for r in 0u64..n {
-                buf.clear()
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
                 buf.push_byte(123u8)
                 nn_emit_children(mut buf, tree, r, typed_vals, dyn_vals)?
                 buf.push_byte(125u8)
-                let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
+                let text: str = try { buf.into_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
                 out.push(Value.Json(move text))
             }
             return out
@@ -1534,9 +1538,9 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
             let v: Value = shared_rows[r][i].1.clone()
             if !(v is Value.Null) { leaves.push((shared_rows[r][i].0.clone(), move v)) }
         }
-        buf.clear()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
         nj_emit_leaves(mut buf, mut leaves)?
-        let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
+        let text: str = try { buf.into_str()? } catch { std.Malformed { .. } => fail Error.Protocol("invalid JSON output text") }
         out.push(Value.Json(move text))
     }
     out

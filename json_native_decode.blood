@@ -1221,9 +1221,7 @@ priv fn nj_emit_leaves(mut out: std.bytes.Bytes, mut leaves: Vec<(str, Value)>) 
 priv fn nj_read_shared_rows(mut c: Conn, n: u64) -> Vec<Vec<(str, Value)>> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock,
 } fails { Error } {
-    let rows: Vec<Vec<(str, Value)>> = Vec.with_capacity<Vec<(str, Value)>>(n)
-    for _ in 0u64..n { rows.push([]) }
-    if n == 0u64 { return rows }
+    if n == 0u64 { return Vec.new<Vec<(str, Value)>>() }
     let offsets: Vec<u64> = Vec.with_capacity<u64>(n)
     for _ in 0u64..n { offsets.push(read_u64(mut c)?) }
     let prev_end: u64 = 0u64
@@ -1232,7 +1230,9 @@ priv fn nj_read_shared_rows(mut c: Conn, n: u64) -> Vec<Vec<(str, Value)>> needs
         prev_end = offsets[i]
     }
     let total: u64 = prev_end
-    if total == 0u64 { return rows }
+    if total == 0u64 { return Vec.new<Vec<(str, Value)>>() }
+    let rows: Vec<Vec<(str, Value)>> = Vec.with_capacity<Vec<(str, Value)>>(n)
+    for _ in 0u64..n { rows.push([]) }
     let paths: Vec<str> = Vec.with_capacity<str>(total)
     for _ in 0u64..total { paths.push(read_str(mut c)?) }
     let vals: Vec<Value> = Vec.with_capacity<Value>(total)
@@ -1307,6 +1307,19 @@ priv fn nj_read_dynamic_data(mut c: Conn, state: DynamicReadState, n: u64) -> Ve
                 out.push(Value.Json(move text))
             }
             return out
+        }
+    }
+    // Common single-variant dynamic path: all rows use the same typed variant (for example a
+    // String, Int64 or Bool JSON field). Decode the column directly without scatter buffers.
+    if state.names.len() == 2u64 {
+        let variant_idx: u64 = if state.names[0u64] == "SharedVariant" { 1u64 }
+            else if state.names[1u64] == "SharedVariant" { 0u64 }
+            else { 2u64 }
+        if variant_idx < 2u64 {
+            let all_match: bool = for i in 0u64..n { if disc[i].to_u64() != variant_idx { break false } } else { true }
+            if all_match {
+                return read_native_col_data(mut c, state.cols[variant_idx].clone(), n)?
+            }
         }
     }
     nj_read_dynamic_after_disc(mut c, state, n, disc)?
@@ -1479,7 +1492,7 @@ priv fn decode_native_json_data(mut c: Conn, state: JsonReadState, n: u64) -> Ve
         dyn_vals.push(read_native_col_data(mut c, col, n)?)
     }
     let shared_rows: Vec<Vec<(str, Value)>> = nj_read_shared_rows(mut c, n)?
-    let any_shared: bool = for r in 0u64..n { if shared_rows[r].len() > 0u64 { break true } } else { false }
+    let any_shared: bool = shared_rows.len() > 0u64
     let out: Vec<Value> = Vec.with_capacity<Value>(n)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if !any_shared {
